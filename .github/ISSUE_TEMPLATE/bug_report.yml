@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a bug, hardware quirk, or compatibility issue in GleamOS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: GleamOS Version
+      description: Output of `cat /etc/gleam/version`
+      placeholder: "1.1.1"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: PC / Laptop Hardware
+      description: CPU, GPU, and RAM (or paste output of `gleam bench --cli`)
+      placeholder: "Dell Latitude E6510 / Intel Core i5 / 4 GB RAM"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and steps to reproduce it.
+    validations:
+      required: true

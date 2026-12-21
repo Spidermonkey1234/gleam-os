@@ -1,82 +1,185 @@
 <div align="center">
 
-<img src="assets/gleam-logo.png" alt="GleamOS Logo" width="128" />
+<br />
 
-# GleamOS 1.1
+<img src="assets/gleam-logo.png" alt="GleamOS Logo" width="112" />
 
-### *One desktop. Every app.*
+# GleamOS
 
-A fast, lightweight, liquid-glass Linux desktop built on **Debian 13 (Trixie)** — engineered to run smoothly on everything from 2 GB legacy laptops to modern gaming rigs.
+### *One desktop. Every app. Any PC.*
 
-[![Latest Release](https://img.shields.io/github/v/release/Spidermonkey1234/gleam-os?style=for-the-badge&color=2B8ADA)](https://github.com/Spidermonkey1234/gleam-os/releases/latest)
-[![Watch Trailer](https://img.shields.io/badge/YouTube-Watch%20Trailer-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/p-rgWZuPN74)
-[![Base](https://img.shields.io/badge/Base-Debian%2013%20Trixie-A81D33?style=for-the-badge&logo=debian&logoColor=white)](https://www.debian.org/)
-[![Display](https://img.shields.io/badge/Display-Native%20Wayland-2B8ADA?style=for-the-badge)](https://wayland.freedesktop.org/)
-[![Idle Overhead](https://img.shields.io/badge/Compat%20Idle%20RAM-0%20MB-248F59?style=for-the-badge)](#universal-app-compatibility)
+A fast, lightweight, **liquid-glass Linux desktop** built on **Debian 13 (Trixie)** and **native Wayland** — engineered to revive 2 GB laptops from 2008 and fly on modern gaming rigs with **0 MB idle compatibility overhead**.
 
-[**Download Latest ISO**](https://github.com/Spidermonkey1234/gleam-os/releases/latest) • [**Watch Launch Trailer**](https://youtu.be/p-rgWZuPN74) • [**Features**](#highlights) • [**Shortcuts**](#keyboard-shortcuts) • [**CLI Reference**](#gleam-cli) • [**Install Guide**](#installation)
+<br />
+
+[![Latest Release](https://img.shields.io/github/v/release/Spidermonkey1234/gleam-os?style=for-the-badge&logo=github&color=2B8ADA&label=Latest%20Release)](https://github.com/Spidermonkey1234/gleam-os/releases/latest)
+[![Watch Trailer](https://img.shields.io/badge/YouTube-Official%20Trailer-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/p-rgWZuPN74)
+[![Watch Short](https://img.shields.io/badge/Shorts-32s%20Overview-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/shorts/bEM32MefyRo)
+[![Debian 13](https://img.shields.io/badge/Base-Debian%2013%20Trixie-A81D33?style=for-the-badge&logo=debian&logoColor=white)](https://www.debian.org/)
+[![Wayland](https://img.shields.io/badge/Display-Native%20Wayland-0EA5E9?style=for-the-badge)](https://wayland.freedesktop.org/)
+[![License](https://img.shields.io/badge/License-MIT-10B981?style=for-the-badge)](LICENSE)
+
+<br />
+
+[**Download ISO (`v1.1.1`)**](https://github.com/Spidermonkey1234/gleam-os/releases/latest) &nbsp;&bull;&nbsp; [**Watch Launch Trailer**](https://youtu.be/p-rgWZuPN74) &nbsp;&bull;&nbsp; [**4K Wallpapers**](#-31-curated-4k--live-video-wallpapers) &nbsp;&bull;&nbsp; [**Native Apps**](#-native-c-utility-suite) &nbsp;&bull;&nbsp; [**Shortcuts**](#-windows-familiar-shortcuts) &nbsp;&bull;&nbsp; [**Install Guide**](#-installation)
+
+<br />
+
+<a href="https://youtu.be/p-rgWZuPN74">
+  <img src="assets/hero-banner.jpg" alt="GleamOS 1.1 Liquid Glass Desktop — Click to Watch Official Launch Trailer" width="100%" />
+</a>
+
+<sub><em>Click above to watch the official 66-second Launch Trailer on <a href="https://www.youtube.com/@GleamOS">@GleamOS</a> &bull; Try live from USB without installing!</em></sub>
 
 </div>
 
+<br />
+
 ---
 
-## Visuals — 12 Curated 4K Wallpapers & Live Video Studio
+## Why GleamOS?
 
-GleamOS pairs a frosted liquid-glass desktop with **10 flagship 4K static wallpapers** (including Emerald Aurora Fjord, Dolomite Lake, Mojave Dunes, Twilight Peaks, Mount Fuji Dawn, Sapphire & Arctic Glass, Pacific Coast, and Signature Light/Dark) plus **2 seamless 4K live video wallpapers** and custom `.mp4`/`.webm`/`.mkv` video uploads inside **Gleam Wallpaper Studio**.
+Microsoft told millions of perfectly working PCs they were "too old" for Windows 11. Other modern desktops either eat 4+ GB of RAM at idle, hide behind paywalls, or break the moment you double-click a Windows `.exe` or Android `.apk`.
 
-| Light Mode (Frosted Pearl) | Dark Mode (Deep Obsidian) |
+**GleamOS 1.1** solves all of it — **100% free & open source forever**:
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Real Liquid Glass &mdash; Or Auto Lite Mode</h3>
+      <p>Frosted translucency across the Dock, Control Center, and Spotlight on modern GPUs — and automatic frame-1 crisp rounded <strong>Lite Mode</strong> on pre-2013 legacy GPUs and 2 GB laptops.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Double-Click Any App Format</h3>
+      <p>Run <code>.exe</code>, <code>.msi</code>, <code>.apk</code>, <code>.dmg</code>, <code>.deb</code>, <code>.rpm</code>, <code>.AppImage</code>, and <code>.flatpakref</code> directly from Files. Every compatibility layer sleeps at <strong>0 MB idle RAM</strong> until you launch an app.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>19 KB Pure-C Speed Engine</h3>
+      <p>Zero Python background daemons. Zero Electron bloat. Native C global hotkeys (<code>gleamd</code>), Linux 6.12 MGLRU, <code>zstd</code> ZRAM up to 125% RAM, and socket-activated Wi-Fi printing (<code>0 MB</code> idle).</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>1-Click OTA Updates + Rollback</h3>
+      <p>Update GleamOS straight from GitHub Releases inside <strong>Gleam Updater</strong> with SHA-256 verification and automatic pre-update snapshots so you can roll back in one click anytime.</p>
+    </td>
+  </tr>
+</table>
+
+<br />
+
+---
+
+## 31 Curated 4K & Live Video Wallpapers
+
+GleamOS ships **29 razor-sharp 4K static wallpapers** plus **2 seamless hardware-accelerated 4K live video loops** and custom `.mp4`/`.webm`/`.mkv` video uploads inside **Gleam Wallpaper Studio** — and all 31 appear natively inside Cutefish Settings.
+
+<p align="center">
+  <img src="assets/gallery-wallpapers.jpg" alt="GleamOS 31 Curated 4K Wallpapers Gallery" width="100%" />
+</p>
+
+| Signature Light Mode (Frosted Pearl) | Signature Dark Mode (Deep Obsidian) |
 | :---: | :---: |
-| <img src="assets/gleam-light-preview.jpg" alt="GleamOS Light Mode 4K Wallpaper" /> | <img src="assets/gleam-dark-preview.jpg" alt="GleamOS Dark Mode 4K Wallpaper" /> |
-| **Emerald Aurora Fjord (4K)** | **Dolomite Alpine Lake (4K)** |
-| <img src="assets/gleam-aurora-preview.jpg" alt="GleamOS Aurora Fjord 4K Wallpaper" /> | <img src="assets/gleam-alpine-preview.jpg" alt="GleamOS Dolomite Lake 4K Wallpaper" /> |
+| <img src="assets/gleam-light-preview.jpg" alt="GleamOS Light Mode 4K" /> | <img src="assets/gleam-dark-preview.jpg" alt="GleamOS Dark Mode 4K" /> |
+
+<details>
+<summary><strong>View full list of all 31 built-in 4K wallpapers</strong></summary>
+<br />
+
+- **Live 4K Video Loops:** `Gleam Light (4K Live)`, `Gleam Dark (4K Live)` + unlimited custom `.mp4`/`.webm`/`.mkv`/`.mov` uploads
+- **Aurora & Night:** `Emerald Aurora Fjord`, `Aurora Lofoten Village`, `Twilight Alpine Peaks`, `Deep Nebula`, `Aurora Glass Mesh`
+- **Alpine & Mountains:** `Patagonia Mirror`, `Alpine Valley`, `Dolomite Glacial Lake`, `Autumn Dolomites`, `Mount Fuji Dawn`, `Yosemite Valley`, `Matterhorn Reflection`, `Lake Louise`, `Mount Shasta`
+- **Coasts, Forests & Deserts:** `Misty Coastal Cove`, `Golden Pacific Coast`, `Mojave Dunes`, `Sunlit Pine Forest`, `Kyoto Bamboo`, `Golden Mist Sunrise`, `Sunset Clouds`, `Canyon Sunrise`
+- **Liquid Glass & Minimal Silk:** `Gleam Light`, `Gleam Dark`, `Sapphire Glass`, `Arctic Glass`, `Obsidian Waves`, `Pearl Pastel Silk`, `Peach Copper Silk`
+
+</details>
+
+<br />
 
 ---
 
-## Highlights (What's New in GleamOS 1.1)
+## Native C Utility Suite
 
-- **Pure-C Hotkey Daemon (`gleamd`):** Replaces Python background listeners with a 19 KB pure-C `evdev` daemon (~1.5 MB RSS, 0% idle CPU) supporting instant Windows-familiar shortcuts out of the box.
-- **Native Clipboard History (`Win+V`):** Searchable Wayland clipboard history powered by `wl-paste --watch` (0% idle CPU) and a crisp native GTK3 picker.
-- **Gleam Web Apps Studio:** Turn ChatGPT, YouTube, Spotify, Netflix, Discord, Google Docs, Xbox Cloud, or any custom URL into a standalone Dock & Spotlight app at **0 MB idle RAM** — no Electron bloat.
-- **First-Boot Welcome & Starter Packs:** Pick Light/Dark Mode, your 4K wallpaper, and optional 1-click packs (*Everyday Essentials*, *PC Gaming Stack*, *Creator Studio*, or *Developer Pack*) while keeping the base OS 100% bloat-free.
-- **Live RAM Flex & Health Card (`Win+B`):** Real-time RAM comparison vs Windows 11, cold boot time, ZRAM `zstd` compression pool, hardware performance tier, privacy verification, and 1-click **Copy Flex Stats** + **Auto-Repair**.
-- **1-Click OTA Updates + Automatic Rollback Snapshots:** Open **Gleam Updater** to verify (SHA-256) and install updates directly from GitHub Releases — every update automatically saves a 1-click rollback snapshot first, paired with a quiet daily update notifier.
-- **Universal App Compatibility (0 MB Idle RAM):** Double-click `.deb`, `.AppImage`, `.flatpakref`, `.rpm`, `.exe`, `.msi`, `.apk`, `.dmg`, `.jar`, or archives directly in Files. Wine WoW64 auto-enables DXVK on Vulkan GPUs and indexes Windows shortcuts straight into Spotlight.
-- **4-Tier Adaptive Hardware Tuner:** Automatically classifies your PC (`ultra`, `balanced`, `legacy-gpu`, or `feather` for ≤1.6 GB RAM), activates `zstd` ZRAM up to 125% RAM, enables socket-activated zero-driver Wi-Fi printing (`cups.socket` + `avahi`), full media/Bluetooth codecs, and frame-1 Lite Mode on pre-2013 GPUs.
-- **One-Key Game Boost (`Win+G`) & Smart Screenshots (`Win+Shift+S`):** Pause live wallpapers, freeze background noise, and wrap games with `gamemoderun` in one tap — or snap screenshots straight to `~/Pictures/Screenshots` and your clipboard simultaneously.
+Every custom GleamOS app is compiled to a tiny **19–43 KB native C / GTK3 Wayland binary**, syncs automatically to Cutefish Light & Dark Mode, and leaves **0 MB** running when closed.
+
+<p align="center">
+  <img src="assets/apps-showcase.png" alt="GleamOS Native C Utility Apps Suite" width="100%" />
+</p>
+
+- **Gleam Store** — Browse and 1-click install 2,800+ live Flathub & Debian apps (Discord, Spotify, Steam, OBS, VLC, Roblox/Sober, and more) at 0 MB idle.
+- **Gleam Updater** — One-click serverless OTA updates straight from GitHub Releases, offline `.gleamupdate` support, automatic pre-update rollback snapshots, and a quiet daily update check.
+- **Gleam Wallpaper Studio** — Switch across all 31 built-in 4K wallpapers, toggle Auto Light/Dark sync, or upload your own looping video wallpapers.
+- **Gleam Web Apps** — Turn ChatGPT, YouTube, Spotify, Netflix, Discord, Google Docs, WhatsApp, Xbox Cloud, or any website into a standalone Dock & Spotlight app with zero Electron RAM overhead.
+- **Clipboard History (`Win+V`)** — Zero-CPU Wayland clipboard watcher (`wl-paste --watch`) with instant keyboard-driven search.
+- **Gleam Flex & Health Card (`Win+B`)** — Live RAM vs Windows 11 benchmark, ZRAM compression pool, cold boot time, adaptive hardware tier, privacy shield, 1-click Copy Flex Stats, and **Auto-Repair**.
+- **Lite Mode & Game Boost (`Win+G`)** — Instantly pause live wallpapers, cut GPU blur, freeze background noise, and wrap games with `gamemoderun` for maximum FPS.
+- **First-Boot Welcome** — 60-second theme, wallpaper, and optional Starter Pack picker (*Everyday*, *PC Gaming*, *Creator Studio*, *Developer*) while keeping the base install 100% bloat-free.
+
+<br />
+
+---
+
+## Performance & Minimum Requirements
+
+<p align="center">
+  <img src="assets/ram-comparison.png" alt="GleamOS vs Windows 11 RAM Usage and Minimum Requirements" width="100%" />
+</p>
+
+GleamOS automatically classifies your hardware on every boot in `<40 ms` (`gleam-hw-tune`):
+
+| Tier | Detected Hardware | Automatic Tuning |
+| :--- | :--- | :--- |
+| **`ultra`** | Modern GPU + 6+ GB RAM | Full Liquid Glass, 4K Live Wallpapers, `zstd` ZRAM, BBR networking |
+| **`balanced`** | Modern GPU + 2.5–6 GB RAM | Full Liquid Glass + 125% `zstd` ZRAM turbo + MGLRU |
+| **`legacy-gpu`** | Pre-2013 Intel / NVIDIA / AMD GPUs | Automatic frame-1 clean rounded **Lite Mode** (zero compositor lag) |
+| **`feather`** | &le;1.6 GB RAM antique PCs | Extra `zstd` ZRAM + automatic safety swapfile + Lite Mode |
+
+<br />
 
 ---
 
 ## Universal App Compatibility
 
-| Ecosystem | Formats Supported | Runtime | Idle RAM |
-| :--- | :--- | :--- | :--- |
-| **Linux Native** | `.deb`, `.AppImage`, `.flatpak`, `.flatpakref`, `.rpm`, `.jar`, `.sh` | APT, Flatpak/Flathub, FUSE2/3, Distrobox | `0 MB` |
-| **Windows & PC Games** | `.exe`, `.msi`, `.bat`, `.cmd`, `.lnk` | Wine 10 WoW64, DXVK, GameMode, Steam/Heroic (optional) | `0 MB` |
+| Ecosystem | Supported Formats | Engine | Idle RAM |
+| :--- | :--- | :--- | :---: |
+| **Linux Native** | `.deb`, `.AppImage`, `.flatpak`, `.flatpakref`, `.rpm`, `.jar`, `.sh` | APT, Flatpak/Flathub, FUSE 2/3, Distrobox | `0 MB` |
+| **Windows & PC Games** | `.exe`, `.msi`, `.bat`, `.cmd`, `.lnk` | Wine 10 WoW64, auto-DXVK, GameMode, Steam/Heroic | `0 MB` |
 | **Android** | `.apk`, `.xapk`, `.apkm` | Waydroid multi-window (on-demand) | `0 MB` |
 | **macOS (Preview)** | `.dmg`, `.pkg`, `.app` | Darling Preview (on-demand) | `0 MB` |
-| **Web Apps** | Any URL (`ChatGPT`, `Spotify`, `YouTube`, `Netflix`…) | Standalone Chromium `--app` | `0 MB` |
+| **Web Apps** | Any URL (`ChatGPT`, `YouTube`, `Spotify`, `Netflix`…) | Standalone Chromium `--app` | `0 MB` |
 | **Archives** | `.zip`, `.7z`, `.rar`, `.tar.*`, `.iso`, `.cab` | `bsdtar`, `7zip`, `unrar-free`, `zstd` | `0 MB` |
+
+<br />
 
 ---
 
-## Keyboard Shortcuts
+## Windows-Familiar Shortcuts
+
+Powered by the 19 KB pure-C `gleamd` daemon (~1.5 MB RSS, 0% idle CPU):
 
 | Shortcut | Action |
 | :--- | :--- |
-| **Tap `Windows / Super`** *(or `Alt+Space`)* | Open **Gleam Search** (Spotlight) |
+| **Tap `Win` / `Super`** *(or `Alt + Space`)* | Open **Gleam Spotlight** (instant search & calculator) |
 | **`Win + V`** | Open **Clipboard History** |
 | **`Win + B`** | Open **Gleam Flex & Health Card** |
-| **`Win + G`** | Toggle **Game Boost** (Max FPS) |
-| **`Win + Shift + S`** | **Smart Screenshot** (Save + Copy to Clipboard) |
+| **`Win + G`** | Toggle **Auto Game Boost** (Max FPS) |
+| **`Win + Shift + S`** | **Smart Screenshot** (saves to `~/Pictures/Screenshots` + copies to clipboard) |
 | **`Ctrl + Shift + Esc`** | Open **System Monitor** (Task Manager) |
-| **`Win + E`** | Open **Files** |
-| **`Win + I`** | Open **Settings** |
-| **`Win + R`** | Open **Gleam Search** (Run) |
-| **`Win + X`** | Open **Terminal** |
+| **`Win + E`** / **`Win + I`** / **`Win + X`** / **`Win + R`** | **Files** / **Settings** / **Terminal** / **Spotlight Run** |
+
+<br />
 
 ---
 
-## `gleam` CLI
+## Installation
+
+1. Download **`gleam-os-1.1.1-amd64.iso`** (~1.9 GB) from the [**Latest Release**](https://github.com/Spidermonkey1234/gleam-os/releases/latest).
+2. Copy the ISO onto a [**Ventoy**](https://www.ventoy.net/) USB drive *(recommended — drag & drop, no reflashing)*, or flash it with **Rufus** / **BalenaEtcher**.
+3. Boot from USB to try the complete Live Desktop immediately or launch **Install GleamOS** (supports clean install or dual-booting alongside Windows).
+4. Once installed, open **Gleam Updater** anytime to install future updates in 1 click without reinstalling.
+
+<details>
+<summary><strong>Full <code>gleam</code> CLI Reference</strong></summary>
 
 ```bash
 gleam status              # View active compatibility layers & RAM usage
@@ -86,9 +189,9 @@ gleam webapps             # Turn any website into a standalone Dock app (0 MB id
 gleam welcome             # Open First-Boot Welcome & Starter App Packs
 gleam boost [on|off|run]  # Toggle Game Boost / Max-FPS Mode (Win+G)
 gleam shot [--full]       # Smart Screenshot to ~/Pictures/Screenshots + Clipboard
-gleam store               # Open native Gleam Store (Flathub + Debian APT)
+gleam store               # Open Gleam Store (Flathub + Debian APT)
 gleam update [rollback]   # 1-click OTA Updater & Rollback Snapshots
-gleam wallpaper           # Open 12-Wallpaper 4K Static & Live Video Studio
+gleam wallpaper           # Open 31-Wallpaper 4K Static & Live Video Studio
 gleam lite [on|off]       # Toggle Lite / Max-FPS efficiency mode
 gleam spotlight           # Open liquid-glass Gleam Search
 gleam enable gaming       # Install Steam, Heroic, DXVK & Proton stack
@@ -97,11 +200,38 @@ gleam doctor --fix        # Self-healing audio, Wi-Fi, GPU, ZRAM & package docto
 gleam boot-win            # One-shot UEFI reboot into Windows
 ```
 
+</details>
+
+<details>
+<summary><strong>Hardware & Old PC Support Highlights</strong></summary>
+
+- **Pre-loaded Firmware & Microcode:** Broad Intel, Realtek, Qualcomm/Atheros, and AMD Wi-Fi & GPU firmware + `intel-microcode` & `amd64-microcode`.
+- **Legacy Laptop Safe:** Removes broken `nouveau.atomic=1` flags for 2010–2012 NVIDIA laptops (e.g. Dell Latitude E6510 / NVS 3100M), includes Elan Chromebook I2C touchpad fixes, and auto-enables Lite Mode on legacy GPUs.
+- **Zero-Driver Printing & Full Codecs:** Socket-activated `cups.socket` + `avahi` + `ipp-usb` (0 MB idle), complete GStreamer + FFmpeg + Bluetooth audio codecs, and Windows-metric fonts (`fonts-liberation`, `fonts-crosextra-carlito`).
+
+</details>
+
+<details>
+<summary><strong>Source Code Layout</strong></summary>
+
+The native C source files powering GleamOS's hotkey daemon and GTK3 Wayland utility suite live directly in [`src/`](src/):
+- [`src/gleamd.c`](src/gleamd.c) — 19 KB pure-C Linux `evdev` global hotkey daemon
+- [`src/cf-spotlight-ui.c`](src/cf-spotlight-ui.c) — Liquid-glass native Wayland Spotlight search
+- [`src/gleam-wallpaper-ui.c`](src/gleam-wallpaper-ui.c) & [`src/gleam-wallpaper-daemon.c`](src/gleam-wallpaper-daemon.c) — 4K Static & Live Video Wallpaper Studio + Wayland video surface daemon
+- [`src/gleam-update-ui.c`](src/gleam-update-ui.c) — 1-click GitHub Releases OTA Updater with Rollback UI
+- [`src/gleam-clip-ui.c`](src/gleam-clip-ui.c) — Searchable Wayland Clipboard History (`Win+V`)
+- [`src/gleam-webapps-ui.c`](src/gleam-webapps-ui.c) — Zero-bloat Web Apps Studio
+- [`src/gleam-bench-ui.c`](src/gleam-bench-ui.c) — Live RAM Flex & System Health Card (`Win+B`)
+- [`src/gleam-welcome-ui.c`](src/gleam-welcome-ui.c) — First-Boot Welcome & Optional Starter Packs
+
+</details>
+
 ---
 
-## Installation
+<div align="center">
 
-1. Download **`gleam-os-1.1.0-amd64.iso`** from the [**Latest Release**](https://github.com/Spidermonkey1234/gleam-os/releases/latest).
-2. Copy the ISO onto a [**Ventoy**](https://www.ventoy.net/) USB drive (recommended) or flash it with Rufus / BalenaEtcher.
-3. Boot your PC from USB to try the live desktop or launch **Install GleamOS**.
-4. After installing, open **Gleam Updater** anytime to receive future updates in one click — with automatic pre-update rollback snapshots.
+Built on **Debian 13 (Trixie)** & **Cutefish Wayland** &bull; Open Source under the [MIT License](LICENSE)
+
+If GleamOS revived an old laptop or saved you from buying a new PC, consider starring the repo &#11088;
+
+</div>
