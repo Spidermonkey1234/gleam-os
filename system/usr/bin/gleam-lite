@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# GleamOS 1.0.1 — Lite / Max-FPS Efficiency Mode Toggle
+# Usage: gleam-lite [on|off|toggle|status]
+# Cuts GPU blur/transparency & pauses live video wallpaper for old PCs, battery life, or max FPS gaming.
+set -euo pipefail
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+
+is_lite() {
+    gdbus call --session --dest org.cutefish.Services \
+        --object-path /org/cutefish/Services/Appearance \
+        --method org.freedesktop.DBus.Properties.Get \
+        org.cutefish.Services.Appearance reduceTransparency 2>/dev/null | grep -q "true"
+}
+
+set_lite() {
+    local enable="$1"
+    if [ "$enable" = "true" ]; then
+        pkill -f '[/]usr/libexec/cutefish-compat/gleam-wallpaper-daemon' 2>/dev/null || true
+        gdbus call --session --dest org.cutefish.Services \
+            --object-path /org/cutefish/Services/Appearance \
+            --method org.cutefish.Services.Appearance.setReduceTransparency true >/dev/null 2>&1 || true
+        notify-send --app-name="GleamOS" "Lite Mode Enabled" "Reduced blur & paused live wallpaper for maximum speed and battery life." 2>/dev/null || true
+        echo "GleamOS Lite Mode: ON (maximum speed & battery efficiency)"
+    else
+        gdbus call --session --dest org.cutefish.Services \
+            --object-path /org/cutefish/Services/Appearance \
+            --method org.cutefish.Services.Appearance.setReduceTransparency false >/dev/null 2>&1 || true
+        notify-send --app-name="GleamOS" "Full Liquid Glass Restored" "Visual effects and translucency restored." 2>/dev/null || true
+        echo "GleamOS Lite Mode: OFF (full liquid glass)"
+    fi
+}
+
+cmd="${1:-toggle}"
+case "$cmd" in
+    on|enable|1)  set_lite true ;;
+    off|disable|0) set_lite false ;;
+    toggle)
+        if is_lite; then set_lite false; else set_lite true; fi
+        ;;
+    status)
+        if is_lite; then echo "Lite Mode: ON"; else echo "Lite Mode: OFF"; fi
+        ;;
+    *)
+        echo "Usage: gleam-lite [on|off|toggle|status]"
+        exit 1
+        ;;
+esac

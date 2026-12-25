@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# GleamOS 1.1 Auto Game Boost (Win+G / gleam boost [on|off|toggle|run <cmd>])
+# Pauses live video wallpaper, switches to zero-overhead Lite compositor, freezes background noise,
+# and wraps games with gamemoderun for maximum FPS.
+set -euo pipefail
+
+STATE="/tmp/gleam-boost-${UID}.active"
+
+boost_on() {
+    touch "$STATE"
+    /usr/bin/gleam-lite on >/dev/null 2>&1 || true
+    /usr/bin/cf-focus freeze >/dev/null 2>&1 || true
+    notify-send --app-name="GleamOS" "Game Boost ON" "Paused live wallpaper, reduced blur, and froze background apps for max FPS." 2>/dev/null || true
+    echo "GleamOS Game Boost: ON"
+}
+
+boost_off() {
+    rm -f "$STATE"
+    /usr/bin/cf-focus unfreeze >/dev/null 2>&1 || true
+    /usr/bin/gleam-lite off >/dev/null 2>&1 || true
+    /usr/bin/gleam-wallpaper apply >/dev/null 2>&1 || true
+    notify-send --app-name="GleamOS" "Game Boost OFF" "Restored full Liquid Glass & background apps." 2>/dev/null || true
+    echo "GleamOS Game Boost: OFF"
+}
+
+case "${1:-toggle}" in
+    on|enable)
+        boost_on
+        ;;
+    off|disable)
+        boost_off
+        ;;
+    toggle)
+        if [[ -f "$STATE" ]]; then boost_off; else boost_on; fi
+        ;;
+    status)
+        if [[ -f "$STATE" ]]; then echo "Game Boost: ON"; else echo "Game Boost: OFF"; fi
+        ;;
+    run)
+        shift
+        if [[ $# -lt 1 ]]; then
+            echo "Usage: gleam-boost run <command> [args...]" >&2
+            exit 1
+        fi
+        boost_on
+        trap 'boost_off' EXIT
+        if command -v gamemoderun >/dev/null 2>&1; then
+            gamemoderun "$@"
+        else
+            "$@"
+        fi
+        ;;
+    *)
+        echo "Usage: gleam-boost [on|off|toggle|status|run <cmd>]" >&2
+        exit 1
+        ;;
+esac

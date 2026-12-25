@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# gleam-gpu — GleamOS 1.2.1 Universal GPU Driver Status & 1-Click NVIDIA Installer
+# Intel & AMD GPUs work out-of-the-box via Mesa 25 + Vulkan + VA-API + firmware-*.
+# For NVIDIA GPUs, this installs the official Debian 13 NVIDIA driver + Vulkan ICD +
+# nvidia-drm.modeset=1 in 1 click (keeping the ISO <2.0 GiB!).
+
+GPU_INFO=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' || echo "Unknown GPU")
+echo "=== GleamOS GPU Driver Manager ==="
+echo "Detected GPU(s):"
+echo "$GPU_INFO" | sed 's/^/  /'
+echo ""
+
+if echo "$GPU_INFO" | grep -qi "nvidia"; then
+    if lsmod 2>/dev/null | grep -qw nvidia; then
+        echo "Status: Proprietary NVIDIA kernel driver is ACTIVE."
+        nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || true
+        exit 0
+    fi
+    echo "Status: Running open-source Nouveau/NVK driver."
+    if [[ "${1:-}" == "--install" || "${1:-}" == "install" ]]; then
+        echo "Installing official NVIDIA driver + Vulkan + Wayland DRM modeset..."
+        sudo apt-get update
+        sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
+            linux-headers-amd64 nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
+        sudo mkdir -p /etc/default/grub.d
+        printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT nvidia-drm.modeset=1"\n' \
+            | sudo tee /etc/default/grub.d/97-gleam-nvidia.cfg >/dev/null
+        sudo chmod 0644 /etc/default/grub.d/97-gleam-nvidia.cfg
+        sudo update-grub || true
+        echo ""
+        echo "NVIDIA driver installed! Reboot once to activate full GPU acceleration."
+    else
+        echo "Tip: For maximum gaming FPS & CUDA on NVIDIA, run: gleam gpu install"
+    fi
+elif echo "$GPU_INFO" | grep -qiE "amd|ati|radeon"; then
+    echo "Status: AMD Radeon/RADV Vulkan + VA-API hardware acceleration is ACTIVE out of the box."
+elif echo "$GPU_INFO" | grep -qi "intel"; then
+    echo "Status: Intel Iris/UHD/Arc ANV Vulkan + VA-API hardware acceleration is ACTIVE out of the box."
+else
+    echo "Status: Mesa 25 Gallium/llvmpipe graphics active (VM Fast Mode auto-tuned in VMs)."
+fi

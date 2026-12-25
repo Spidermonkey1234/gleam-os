@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# GleamOS 1.1 Over-The-Air (OTA) System Updater with Automatic 1-Click Rollback Snapshots
+# Usage:
+#   gleam-update                 -> Open Gleam Updater GUI
+#   gleam-update check           -> Check server manifest.json vs installed version
+#   gleam-update apply           -> Snapshot current OS, download, verify SHA-256, and apply update
+#   gleam-update apply-file FILE -> Snapshot current OS & apply offline .gleamupdate file
+#   gleam-update rollback        -> Restore previous GleamOS update snapshot cleanly
+#   gleam-update set-url <URL>   -> Change update source URL (GitHub Releases or LAN)
+set -euo pipefail
+
+source /usr/libexec/cutefish-compat/common.sh
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+export GDK_BACKEND=wayland
+
+UI="/usr/libexec/cutefish-compat/gleam-update-ui"
+VER_FILE="/etc/gleam/version"
+SYS_CONF="/etc/gleam/update.conf"
+USER_CONF="${HOME}/.config/gleam/update.conf"
+
+get_current_version() {
+    if [ -f "$VER_FILE" ]; then
+        tr -d ' \r\n' < "$VER_FILE"
+    else
+        echo "1.1.0"
+    fi
+}
+
+get_update_url() {
+    local url=""
+    if [ -f "$USER_CONF" ]; then
+        url=$(grep -E '^UPDATE_URL=' "$USER_CONF" | tail -n 1 | cut -d= -f2- | tr -d ' \r\n' || true)
+    fi
+    if [ -z "$url" ] && [ -f "$SYS_CONF" ]; then
+        url=$(grep -E '^UPDATE_URL=' "$SYS_CONF" | tail -n 1 | cut -d= -f2- | tr -d ' \r\n' || true)
+    fi
+    echo "${url%/}"
+}
+
+cmd="${1:-ui}"
+shift || true
+
+case "$cmd" in
+    ui|"")
+        exec "$UI"
+        ;;
+    set-url)
+        new_url="${1:-}"
+        if [ -z "$new_url" ]; then
+            echo "Usage: gleam-update set-url https://github.com/Spidermonkey1234/gleam-os/releases/latest/download" >&2
+            exit 1
+        fi
+        mkdir -p "${HOME}/.config/gleam"
+        printf 'UPDATE_URL=%s\n' "${new_url%/}" > "$USER_CONF"
+        echo "Update source set to: ${new_url%/}"
+        ;;
+    check)
+        cur=$(get_current_version)
+        base=$(get_update_url)
+        if [ -z "$base" ]; then
+            echo "ERROR|No update server URL configured."
+            exit 1
+        fi
+        tmp_json=$(mktemp)
+        trap 'rm -f "$tmp_json"' EXIT
+        if ! curl -fsSL --connect-timeout 5 --max-time 10 "${base}/manifest.json" -o "$tmp_json" 2>/dev/null; then
+            echo "OFFLINE|Could not reach update server (${base})"
+            exit 2
+        fi
+        python3 - "$cur" "$tmp_json" <<'PY'
+import json, sys
+cur = sys.argv[1]
+m = json.load(open(sys.argv[2]))
+ver = str(m.get("version", cur))
+notes = str(m.get("notes", "Bug fixes and improvements.")).replace("\n", " • ")
+if ver != cur:
+    print(f"UPDATE|{cur}|{ver}|{notes}")
+else:
+    print(f"UPTODATE|{cur}|{ver}|{notes}")
+PY
+        ;;
+    apply)
+        with_sys="${1:-}"
+        base=$(get_update_url)
+        if [ -z "$base" ]; then
+            echo "No update server URL configured." >&2
+            exit 1
+        fi
+        cf_run_in_terminal "GleamOS System Update" bash -c '
+            set -euo pipefail
+            BASE="$1"
+            WITH_SYS="$2"
+            TMP_DIR=$(mktemp -d)
+            trap "rm -rf \"$TMP_DIR\"" EXIT
+
+            echo "Checking ${BASE}/manifest.json..."
+            curl -fsSL --connect-timeout 8 "${BASE}/manifest.json" -o "$TMP_DIR/manifest.json"
+
+            readarray -t META < <(python3 - "$TMP_DIR/manifest.json" <<PY
+import json, sys
+m = json.load(open(sys.argv[1]))
+print(m.get("version", "1.1.0"))
+print(m.get("sha256", ""))
+print(m.get("tarball", "gleam-update-latest.tar.gz"))
+print(" ".join(m.get("packages", [])))
+print(m.get("notes", ""))
+PY
+            )
+            VER="${META[0]}"
+            SHA="${META[1]}"
+            TAR="${META[2]}"
+            PKGS="${META[3]}"
+            NOTES="${META[4]}"
+
+            echo ""
+            echo "Updating GleamOS to v${VER}"
+            echo "Changes: ${NOTES}"
+            echo ""
+            echo "Downloading ${TAR}..."
+            curl -fSL --progress-bar "${BASE}/${TAR}" -o "$TMP_DIR/$TAR"
+
+            if [ -n "$SHA" ]; then
+                echo "Verifying SHA-256 checksum..."
+                echo "${SHA}  $TMP_DIR/$TAR" | sha256sum -c -
+            fi
+
+            echo ""
+            echo "Applying GleamOS v${VER} update (requires password)..."
+            sudo -v
+
+            # Automatic pre-update safety rollback snapshot!
+            CUR_VER=$(tr -d " \r\n" < /etc/gleam/version 2>/dev/null || echo "1.0.0")
+            echo "Saving 1-click rollback snapshot of GleamOS v${CUR_VER}..."
+            sudo mkdir -p /var/backups/gleam
+            SNAP_PATHS=()
+            for p in etc/gleam etc/systemd/zram-generator.conf etc/systemd/system/gleam-*.service \
+                     etc/sysctl.d/99-cutefish* etc/xdg/autostart/gleam-* \
+                     usr/bin/gleam* usr/bin/cf-* usr/libexec/cutefish-compat \
+                     usr/lib/systemd/user/cutefish-* usr/lib/systemd/user/gleam-* \
+                     usr/share/applications/gleam-* usr/share/applications/cutefish-*; do
+                if compgen -G "/$p" >/dev/null 2>&1; then
+                    SNAP_PATHS+=($p)
+                fi
+            done
+            if [ "${#SNAP_PATHS[@]}" -gt 0 ]; then
+                sudo tar -C / -czf /var/backups/gleam/rollback-prev.tar.gz "${SNAP_PATHS[@]}" 2>/dev/null || true
+                printf "%s\n" "$CUR_VER" | sudo tee /var/backups/gleam/rollback-version >/dev/null
+            fi
+
+            OLD_LOGO_SUM=$(sha256sum /usr/share/plymouth/themes/cutefish-logo/logo.png 2>/dev/null | awk "{print \$1}" || echo "")
+
+            sudo tar -C / --no-same-owner -xzf "$TMP_DIR/$TAR"
+            sudo sed -i "s/\r$//" /usr/bin/gleam* /usr/bin/cf-* /etc/xdg/mimeapps.list /etc/gleam/* \
+                /etc/sysctl.d/* /etc/udev/rules.d/* /etc/systemd/system/gleam-*.service \
+                /etc/systemd/zram-generator.conf /etc/systemd/sleep.conf.d/* /etc/systemd/logind.conf.d/* \
+                /usr/lib/systemd/system-sleep/99-gleam-sleep.sh \
+                /usr/libexec/cutefish-compat/*.sh \
+                /usr/lib/systemd/user/gleam-* /usr/lib/systemd/user/cutefish-* 2>/dev/null || true
+            sudo chmod 0755 /usr/bin/cf-* /usr/bin/gleam* \
+                /usr/lib/systemd/system-sleep/99-gleam-sleep.sh \
+                /usr/libexec/cutefish-compat/*.sh \
+                /usr/libexec/cutefish-compat/gleamd \
+                /usr/libexec/cutefish-compat/spotlight-hotkey-daemon.py \
+                /usr/libexec/cutefish-compat/cf-spotlight-ui \
+                /usr/libexec/cutefish-compat/gleam-wallpaper-daemon \
+                /usr/libexec/cutefish-compat/gleam-wallpaper-ui \
+                /usr/libexec/cutefish-compat/gleam-update-ui \
+                /usr/libexec/cutefish-compat/gleam-clip-ui \
+                /usr/libexec/cutefish-compat/gleam-webapps-ui \
+                /usr/libexec/cutefish-compat/gleam-welcome-ui \
+                /usr/libexec/cutefish-compat/gleam-bench-ui \
+                /usr/libexec/cutefish-compat/gleam-glass-ui 2>/dev/null || true
+
+            sudo rm -f /etc/udev/rules.d/90-cutefish-spotlight-input.rules
+            sudo systemctl daemon-reload 2>/dev/null || true
+            sudo systemctl enable --now gleam-hw-tune.service thermald.service irqbalance.service earlyoom.service fstrim.timer 2>/dev/null || true
+            sudo systemctl enable cups.socket avahi-daemon.socket 2>/dev/null || true
+            sudo systemctl disable cups.service cups-browsed.service 2>/dev/null || true
+            sudo sysctl --system >/dev/null 2>&1 || true
+            sudo udevadm control --reload-rules 2>/dev/null || true
+            sudo udevadm trigger --subsystem-match=input 2>/dev/null || true
+            sudo usermod -aG input "${SUDO_USER:-$USER}" 2>/dev/null || true
+            # Run new version post-update hook immediately so GRUB & permissions always apply on first update
+            if [ -x /usr/libexec/cutefish-compat/gleam-post-update.sh ]; then
+                sudo bash /usr/libexec/cutefish-compat/gleam-post-update.sh || true
+            fi
+            if [ -f /usr/share/icons/Cutefish/index.theme ]; then
+                sudo sed -i "s/^Inherits=.*/Inherits=hicolor,Papirus,Adwaita/" /usr/share/icons/Cutefish/index.theme
+            fi
+            sudo gtk-update-icon-cache -f -q /usr/share/icons/Cutefish 2>/dev/null || true
+            sudo gtk-update-icon-cache -f -q /usr/share/icons/hicolor 2>/dev/null || true
+            systemctl --user daemon-reload 2>/dev/null || true
+            systemctl --user enable --now gleam-clipboard.service gleam-update-notify.timer 2>/dev/null || true
+            pkill -u "$UID" -x gleamd 2>/dev/null || true
+            systemctl --user restart cutefish-spotlight-hotkey.service 2>/dev/null || nohup /usr/libexec/cutefish-compat/gleamd >/dev/null 2>&1 &
+
+            if [ -n "$PKGS" ]; then
+                echo "Installing required GleamOS packages..."
+                export DEBIAN_FRONTEND=noninteractive
+                sudo apt-get update -qq
+                # shellcheck disable=SC2086
+                sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends $PKGS || true
+            fi
+
+            if [ "$WITH_SYS" = "--with-system" ]; then
+                echo "Updating Debian system & Flathub Store apps..."
+                export DEBIAN_FRONTEND=noninteractive
+                sudo apt-get upgrade -y -o Dpkg::Options::="--force-confold" || true
+                flatpak update -y 2>/dev/null || true
+            fi
+
+            sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
+            if [ -f /usr/share/applications/org.gnome.Software.desktop ] && ! grep -q "^NoDisplay=true" /usr/share/applications/org.gnome.Software.desktop; then
+                echo "NoDisplay=true" | sudo tee -a /usr/share/applications/org.gnome.Software.desktop >/dev/null
+            fi
+            sudo rm -f /usr/share/backgrounds/cutefishos/default.jpg
+            sudo update-mime-database /usr/share/mime 2>/dev/null || true
+            sudo update-desktop-database /usr/share/applications 2>/dev/null || true
+
+            NEW_LOGO_SUM=$(sha256sum /usr/share/plymouth/themes/cutefish-logo/logo.png 2>/dev/null | awk "{print \$1}" || echo "")
+            if [ "$OLD_LOGO_SUM" != "$NEW_LOGO_SUM" ]; then
+                echo "Boot logo updated — refreshing initramfs..."
+                sudo update-initramfs -u >/dev/null 2>&1 || true
+            fi
+
+            sudo mkdir -p /etc/gleam
+            printf "%s\n" "$VER" | sudo tee /etc/gleam/version >/dev/null
+            echo ""
+            echo "=== GleamOS successfully updated to v${VER}! (Rollback snapshot saved) ==="
+        ' _ "$base" "$with_sys"
+        ;;
+    apply-file)
+        file="${1:-}"
+        if [ -z "$file" ] || [ ! -f "$file" ]; then
+            echo "Update file not found: $file" >&2
+            exit 1
+        fi
+        cf_run_in_terminal "GleamOS Offline Update: $(basename "$file")" bash -c '
+            set -euo pipefail
+            FILE="$1"
+            echo "Applying local GleamOS update $(basename "$FILE")..."
+            sudo -v
+            CUR_VER=$(tr -d " \r\n" < /etc/gleam/version 2>/dev/null || echo "1.0.0")
+            sudo mkdir -p /var/backups/gleam
+            sudo tar -C / -czf /var/backups/gleam/rollback-prev.tar.gz etc/gleam usr/bin/gleam* usr/bin/cf-* usr/libexec/cutefish-compat 2>/dev/null || true
+            printf "%s\n" "$CUR_VER" | sudo tee /var/backups/gleam/rollback-version >/dev/null
+
+            OLD_LOGO_SUM=$(sha256sum /usr/share/plymouth/themes/cutefish-logo/logo.png 2>/dev/null | awk "{print \$1}" || echo "")
+            sudo tar -C / --no-same-owner -xzf "$FILE"
+            sudo sed -i "s/\r$//" /usr/bin/gleam* /usr/bin/cf-* /etc/xdg/mimeapps.list /usr/libexec/cutefish-compat/*.sh 2>/dev/null || true
+            sudo chmod 0755 /usr/bin/cf-* /usr/bin/gleam* \
+                /usr/libexec/cutefish-compat/*.sh \
+                /usr/libexec/cutefish-compat/gleamd \
+                /usr/libexec/cutefish-compat/spotlight-hotkey-daemon.py \
+                /usr/libexec/cutefish-compat/cf-spotlight-ui \
+                /usr/libexec/cutefish-compat/gleam-wallpaper-daemon \
+                /usr/libexec/cutefish-compat/gleam-wallpaper-ui \
+                /usr/libexec/cutefish-compat/gleam-update-ui \
+                /usr/libexec/cutefish-compat/gleam-clip-ui \
+                /usr/libexec/cutefish-compat/gleam-webapps-ui \
+                /usr/libexec/cutefish-compat/gleam-welcome-ui \
+                /usr/libexec/cutefish-compat/gleam-bench-ui \
+                /usr/libexec/cutefish-compat/gleam-glass-ui 2>/dev/null || true
+            sudo rm -f /usr/share/backgrounds/cutefishos/default.jpg
+            sudo update-mime-database /usr/share/mime 2>/dev/null || true
+            sudo update-desktop-database /usr/share/applications 2>/dev/null || true
+            systemctl --user daemon-reload 2>/dev/null || true
+            systemctl --user restart cutefish-spotlight-hotkey.service gleam-clipboard.service 2>/dev/null || true
+            NEW_LOGO_SUM=$(sha256sum /usr/share/plymouth/themes/cutefish-logo/logo.png 2>/dev/null | awk "{print \$1}" || echo "")
+            if [ "$OLD_LOGO_SUM" != "$NEW_LOGO_SUM" ]; then
+                sudo update-initramfs -u >/dev/null 2>&1 || true
+            fi
+            echo ""
+            echo "=== GleamOS updated from $(basename "$FILE")! ==="
+        ' _ "$(realpath "$file")"
+        ;;
+    rollback)
+        if [ ! -f /var/backups/gleam/rollback-prev.tar.gz ]; then
+            echo "No rollback snapshot found." >&2
+            exit 1
+        fi
+        cf_run_in_terminal "GleamOS 1-Click Rollback" bash -c '
+            set -euo pipefail
+            PREV=$(tr -d " \r\n" < /var/backups/gleam/rollback-version 2>/dev/null || echo "previous")
+            echo "Restoring GleamOS snapshot (v${PREV})..."
+            sudo -v
+            sudo tar -C / --no-same-owner -xzf /var/backups/gleam/rollback-prev.tar.gz
+            sudo systemctl daemon-reload 2>/dev/null || true
+            systemctl --user daemon-reload 2>/dev/null || true
+            systemctl --user restart cutefish-spotlight-hotkey.service 2>/dev/null || true
+            sudo update-desktop-database /usr/share/applications 2>/dev/null || true
+            echo ""
+            echo "=== Successfully rolled back to GleamOS v${PREV}! ==="
+        '
+        ;;
+    *)
+        echo "Usage: gleam-update [ui|check|apply|apply-file FILE|rollback|set-url URL]"
+        exit 1
+        ;;
+esac

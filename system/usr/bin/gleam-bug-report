@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# gleam-bug-report — GleamOS 1.2.0 1-Click Bug Reporter
+# Collects sanitized hardware & OS diagnostics, copies to clipboard, and opens
+# a pre-filled GitHub Issue on Spidermonkey1234/gleam-os.
+
+VER=$(cat /etc/gleam/version 2>/dev/null || echo "1.2.0")
+KERN=$(uname -r)
+TIER=$(cat /run/gleam-tier 2>/dev/null || echo "unknown")
+VIRT=$(systemd-detect-virt --vm 2>/dev/null || true)
+[ -z "$VIRT" ] && VIRT="none"
+CPU=$(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null || echo "unknown")
+RAM=$(free -h 2>/dev/null | awk '/^Mem:/{print $2}' || echo "unknown")
+GPU=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 | sed 's/.*: //' || echo "unknown")
+SLEEP=$(cat /sys/power/mem_sleep 2>/dev/null || echo "unknown")
+
+DIAG=$(cat <<EOF
+### System Info (Auto-Collected by GleamOS Bug Reporter)
+- **GleamOS Version:** ${VER}
+- **Kernel:** ${KERN}
+- **Hardware Tier:** ${TIER} (VM: ${VIRT})
+- **CPU:** ${CPU}
+- **RAM:** ${RAM}
+- **GPU:** ${GPU}
+- **Sleep Modes:** ${SLEEP}
+
+### What happened?
+(Describe the bug or glitch here)
+
+### Steps to reproduce
+1. 
+2. 
+EOF
+)
+
+if command -v wl-copy >/dev/null 2>&1; then
+    printf '%s\n' "$DIAG" | wl-copy 2>/dev/null || true
+fi
+
+if command -v notify-send >/dev/null 2>&1; then
+    notify-send --app-name="GleamOS" "Bug Report Ready" "System diagnostics copied to clipboard! Opening GitHub Issues..." || true
+fi
+
+ENC_BODY=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read()))' <<< "$DIAG" 2>/dev/null || true)
+URL="https://github.com/Spidermonkey1234/gleam-os/issues/new?title=%5BBug%5D+&body=${ENC_BODY}"
+
+if command -v xdg-open >/dev/null 2>&1; then
+    nohup xdg-open "$URL" >/dev/null 2>&1 &
+else
+    echo "$URL"
+fi

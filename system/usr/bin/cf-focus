@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# cf-focus — Game-Aware Background Freezer for Cutefish Flow Edition
+# Freezes heavy background apps (browsers, updaters, chat renderers) while a game
+# is running so 100% of CPU, RAM bandwidth, and disk I/O go to your game, then
+# unfreezes everything cleanly on exit.
+
+STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/cf-focus-frozen.pids"
+FREEZE_TARGETS="chromium|chrome|firefox|brave|discord|vesktop|slack|electron|code|tracker-miner"
+
+usage() {
+    cat <<'EOF'
+cf-focus — Cutefish Flow Game Focus & Background Freezer
+
+Usage:
+  cf-focus run <command> [args...]   Freeze background apps, run game with GameMode, unfreeze on exit
+  cf-focus freeze                    Manually freeze heavy background apps
+  cf-focus unfreeze                  Unfreeze all previously frozen apps
+  cf-focus status                    Show currently frozen processes
+EOF
+}
+
+freeze_bg() {
+    : > "$STATE_FILE"
+    local count=0
+    local pid comm
+    while read -r pid comm; do
+        [[ -z "$pid" || "$pid" == "$$" ]] && continue
+        if kill -STOP "$pid" 2>/dev/null; then
+            echo "$pid" >> "$STATE_FILE"
+            count=$((count + 1))
+        fi
+    done < <(ps -u "$UID" -o pid=,comm= | grep -iE "$FREEZE_TARGETS" || true)
+    echo "cf-focus: froze $count background process(es) (0% CPU / 0% disk I/O)."
+}
+
+unfreeze_bg() {
+    [[ -f "$STATE_FILE" ]] || return 0
+    local count=0
+    local pid
+    while read -r pid; do
+        [[ -z "$pid" ]] && continue
+        if kill -CONT "$pid" 2>/dev/null; then
+            count=$((count + 1))
+        fi
+    done < "$STATE_FILE"
+    rm -f "$STATE_FILE"
+    echo "cf-focus: unfroze $count background process(es)."
+}
+
+case "${1:-}" in
+    run)
+        shift
+        if [[ $# -lt 1 ]]; then
+            echo "Error: missing command to run." >&2
+            exit 1
+        fi
+        trap unfreeze_bg EXIT INT TERM
+        freeze_bg
+        if command -v gamemoderun >/dev/null 2>&1; then
+            gamemoderun "$@"
+        else
+            nice -n -5 "$@" 2>/dev/null || "$@"
+        fi
+        ;;
+    freeze)
+        freeze_bg
+        ;;
+    unfreeze)
+        unfreeze_bg
+        ;;
+    status)
+        if [[ -s "$STATE_FILE" ]]; then
+            echo "Frozen PIDs: $(wc -l < "$STATE_FILE")"
+        else
+            echo "No background apps currently frozen."
+        fi
+        ;;
+    *)
+        usage
+        ;;
+esac

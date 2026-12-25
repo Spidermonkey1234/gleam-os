@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+
+usage() {
+    cat <<'EOF'
+# cf-compat — GleamOS Universal App & File Compatibility Layer
+
+Usage:
+  cf-compat status                          Show runtime status and active RAM usage
+  cf-compat run <file> [args...]            Run/install .AppImage .deb .rpm .flatpakref
+                                            .exe .msi .bat .cmd .lnk .apk .xapk .apkm
+                                            .dmg .pkg .app .zip .7z .rar .tar.* .iso
+  cf-compat enable <layer>                  Setup: linux | distrobox | windows | gaming | android | macos
+  cf-compat stop [all|windows|android|macos] Stop idle/running compatibility runtimes to reclaim RAM
+  cf-compat clean                           Clear temporary caches
+EOF
+}
+
+cmd_status() {
+    echo "GleamOS 1.0 — Universal App Compatibility Status"
+    echo "------------------------------------------------"
+
+    local fp_state="not installed"
+    command -v flatpak >/dev/null 2>&1 && fp_state="ready (0 MB idle)"
+    local db_state="optional (run: cf-compat enable distrobox)"
+    command -v distrobox >/dev/null 2>&1 && db_state="ready"
+    local gm_state="optional (run: cf-compat enable gaming)"
+    if command -v steam >/dev/null 2>&1 || flatpak list --app 2>/dev/null | grep -qiE 'steam|heroic'; then
+        gm_state="ready (GameMode + Proton)"
+    fi
+    printf "  %-16s %s\n" "Linux/Flatpak:" "$fp_state"
+    printf "  %-16s %s\n" "Linux/Distrobox:" "$db_state"
+    printf "  %-16s %s\n" "PC Gaming:" "$gm_state"
+
+    if command -v wine >/dev/null 2>&1; then
+        local win_kb
+        win_kb=$(cf_rss_kb_for_pattern "wineserver|wine64|\\.exe")
+        if (( win_kb > 0 )); then
+            printf "  %-16s running (%d MB RAM)\n" "Windows (Wine):" "$((win_kb / 1024))"
+        else
+            printf "  %-16s ready (0 MB idle)\n" "Windows (Wine):"
+        fi
+    else
+        printf "  %-16s not installed (run: cf-compat enable windows)\n" "Windows (Wine):"
+    fi
+
+    if command -v waydroid >/dev/null 2>&1; then
+        if systemctl is-active --quiet waydroid-container.service 2>/dev/null; then
+            local and_kb
+            and_kb=$(cf_rss_kb_for_pattern "waydroid|lxc-start.*waydroid")
+            printf "  %-16s running (%d MB host RAM)\n" "Android:" "$((and_kb / 1024))"
+        else
+            printf "  %-16s ready (0 MB idle)\n" "Android:"
+        fi
+    else
+        printf "  %-16s on-demand (run: cf-compat enable android)\n" "Android:"
+    fi
+
+    if command -v darling >/dev/null 2>&1; then
+        local mac_kb
+        mac_kb=$(cf_rss_kb_for_pattern "darling|launchd")
+        if (( mac_kb > 0 )); then
+            printf "  %-16s running (%d MB RAM)\n" "macOS (Preview):" "$((mac_kb / 1024))"
+        else
+            printf "  %-16s ready (0 MB idle)\n" "macOS (Preview):"
+        fi
+    else
+        printf "  %-16s on-demand (run: cf-compat enable macos)\n" "macOS (Preview):"
+    fi
+}
+
+cmd_run() {
+    if [[ $# -lt 1 ]]; then
+        echo "Error: missing file path." >&2
+        exit 1
+    fi
+    local target="$1"
+    shift
+    local lower="${target,,}"
+
+    # 2-second per-target debounce + instant visual launch feedback (prevents duplicate windows on older PCs)
+    local deb_key
+    deb_key=$(printf '%s' "$target" | sha256sum | awk '{print $1}')
+    local deb_file="/tmp/gleam-launch-${UID}-${deb_key}"
+    local now_s
+    now_s=$(date +%s)
+    if [[ -f "$deb_file" ]]; then
+        local prev_s
+        prev_s=$(cat "$deb_file" 2>/dev/null || echo 0)
+        if (( now_s - prev_s < 2 )); then
+            exit 0
+        fi
+    fi
+    printf '%s\n' "$now_s" > "$deb_file"
+
+    case "$lower" in
+        appstream://*|*.appimage|*.flatpakref|*.flatpak|*.deb|*.rpm|*.sh|*.run|*.bin|*.jar)
+            cf_notify "GleamOS" "Opening $(basename "${target#appstream://}")..."
+            exec "$CF_LIBEXEC/handle-linux.sh" "$target" "$@"
+            ;;
+        *.exe|*.msi|*.bat|*.cmd|*.lnk)
+            cf_notify "Windows App" "Launching $(basename "$target")..."
+            exec "$CF_LIBEXEC/handle-windows.sh" "$target" "$@"
+            ;;
+        *.apk|*.xapk|*.apkm)
+            cf_notify "Android App" "Preparing $(basename "$target")..."
+            exec "$CF_LIBEXEC/handle-android.sh" "$target" "$@"
+            ;;
+        *.dmg|*.pkg|*.app)
+            cf_notify "macOS App (Preview)" "Opening $(basename "$target")..."
+            exec "$CF_LIBEXEC/handle-macos.sh" "$target" "$@"
+            ;;
+        *.zip|*.7z|*.rar|*.tar|*.tar.gz|*.tgz|*.tar.xz|*.tar.bz2|*.tar.zst|*.cab|*.iso)
+            exec "$CF_LIBEXEC/handle-archive.sh" "$target" "$@"
+            ;;
+        *)
+            exec xdg-open "$target"
+            ;;
+    esac
+}
+
+cmd_enable() {
+    local layer="${1:-}"
+    shift || true
+    case "$layer" in
+        linux)     exec "$CF_LIBEXEC/handle-linux.sh" --setup "$@" ;;
+        distrobox) exec "$CF_LIBEXEC/handle-linux.sh" --setup-distrobox "$@" ;;
+        windows)   exec "$CF_LIBEXEC/handle-windows.sh" --setup "$@" ;;
+        gaming)    exec "$CF_LIBEXEC/handle-windows.sh" --setup-gaming "$@" ;;
+        android)   exec "$CF_LIBEXEC/handle-android.sh" --setup "$@" ;;
+        macos)     exec "$CF_LIBEXEC/handle-macos.sh" --setup "$@" ;;
+        *)
+            echo "Unknown layer: '$layer'. Expected: linux, distrobox, windows, gaming, android, macos" >&2
+            exit 1
+            ;;
+    esac
+}
+
+cmd_stop() {
+    local target="${1:-all}"
+    if [[ "$target" == "all" || "$target" == "windows" ]]; then
+        if command -v wineserver >/dev/null 2>&1; then
+            WINEPREFIX="$CF_DATA_DIR/wine-prefix" wineserver -k 2>/dev/null || true
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "android" ]]; then
+        if command -v waydroid >/dev/null 2>&1; then
+            waydroid session stop 2>/dev/null || true
+            if systemctl is-active --quiet waydroid-container.service 2>/dev/null; then
+                pkexec systemctl stop waydroid-container.service 2>/dev/null || true
+            fi
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "macos" ]]; then
+        if command -v darling >/dev/null 2>&1; then
+            darling shutdown 2>/dev/null || true
+        fi
+    fi
+    cf_notify "Runtimes Stopped" "Stopped $target compatibility layer(s) to free RAM."
+}
+
+cmd_clean() {
+    rm -rf "${CF_CACHE_DIR:?}/extract" "${CF_CACHE_DIR:?}/tmp"
+    echo "Cleaned GleamOS compatibility temporary caches."
+}
+
+case "${1:-}" in
+    status) shift; cmd_status "$@" ;;
+    run)    shift; cmd_run "$@" ;;
+    enable) shift; cmd_enable "$@" ;;
+    stop)   shift; cmd_stop "$@" ;;
+    clean)  shift; cmd_clean "$@" ;;
+    -h|--help|"") usage ;;
+    *)
+        echo "Unknown command: $1" >&2
+        usage
+        exit 1
+        ;;
+esac

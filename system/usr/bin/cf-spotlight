@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# cf-spotlight — Native Wayland Liquid-Glass Spotlight Search for Cutefish Flow
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export GDK_BACKEND=wayland
+
+# Auto-detect active Cutefish Wayland socket (strictly cutefish-<digits> / wayland-<digits>)
+if [[ -z "${WAYLAND_DISPLAY:-}" || ! "${WAYLAND_DISPLAY}" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
+    WAYLAND_DISPLAY=$(systemctl --user show-environment 2>/dev/null | awk -F= '$1=="WAYLAND_DISPLAY"{print $2; exit}' || true)
+    if [[ -z "${WAYLAND_DISPLAY:-}" || ! "${WAYLAND_DISPLAY}" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
+        WAYLAND_DISPLAY=""
+        for sock in "$XDG_RUNTIME_DIR"/cutefish-[0-9]* "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+            base="$(basename "$sock")"
+            if [[ -S "$sock" && "$base" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
+                WAYLAND_DISPLAY="$base"
+                break
+            fi
+        done
+    fi
+    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+fi
+
+# Toggle behavior: if Spotlight is already open, close it cleanly
+if pgrep -u "$UID" -x cf-spotlight-ui >/dev/null 2>&1; then
+    pkill -u "$UID" -x cf-spotlight-ui || true
+    exit 0
+fi
+
+exec /usr/libexec/cutefish-compat/cf-spotlight-ui "$@"

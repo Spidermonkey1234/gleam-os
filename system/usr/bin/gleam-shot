@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# GleamOS 1.1 Smart Screenshot Tool (Win+Shift+S / PrintScreen)
+# Saves to ~/Pictures/Screenshots/GleamShot-<timestamp>.png AND copies image to Wayland clipboard!
+set -euo pipefail
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+
+DIR="${HOME}/Pictures/Screenshots"
+mkdir -p "$DIR"
+OUT="${DIR}/GleamShot-$(date +%Y%m%d-%H%M%S).png"
+
+if command -v cutefish-screenshot >/dev/null 2>&1; then
+    if [[ "${1:-}" == "--full" ]]; then
+        cutefish-screenshot -f -o "$OUT" 2>/dev/null || cutefish-screenshot -o "$OUT" 2>/dev/null || true
+    else
+        cutefish-screenshot -o "$OUT" 2>/dev/null || true
+    fi
+fi
+
+if [[ -s "$OUT" ]]; then
+    if command -v wl-copy >/dev/null 2>&1; then
+        wl-copy --type image/png < "$OUT" 2>/dev/null || true
+    fi
+    notify-send --app-name="GleamOS" "Screenshot Saved & Copied" "Saved to Pictures/Screenshots/$(basename "$OUT") and copied to clipboard." 2>/dev/null || true
+    echo "$OUT"
+else
+    # Fallback: launch interactive Cutefish Screenshot GUI if user cancelled or headless
+    if command -v cutefish-screenshot >/dev/null 2>&1; then
+        exec cutefish-screenshot
+    fi
+fi

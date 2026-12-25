@@ -1,13 +1,15 @@
 /*
- * gleamd.c — GleamOS 1.1.1 Ultra-Lightweight Pure-C Global Hotkey Daemon
- * Replaces python3 spotlight-hotkey-daemon.py (~28 MB RAM -> ~1.5 MB RSS, 0.0% idle CPU).
+ * gleamd.c — GleamOS 1.1.5 Rock-Solid Pure-C Global Hotkey Daemon
+ * Ultra-lightweight (~1.5 MB RSS, 0.0% idle CPU).
  *
- * Fixes in 1.1.1:
- *   - Dynamically detects active XDG_RUNTIME_DIR, WAYLAND_DISPLAY (cutefish-0 / wayland-*),
- *     DBUS_SESSION_BUS_ADDRESS, GDK_BACKEND=wayland & QT_QPA_PLATFORM=wayland before EVERY spawn!
- *   - Singleton flock (/tmp/gleamd-<uid>.lock) so systemd user unit + XDG autostart never collide
- *   - Broadened keyboard detection (supports laptops, Chromebooks, USB, Bluetooth & VM keyboards)
- *   - Diagnostic log at /tmp/gleamd-<uid>.log
+ * Fixes in 1.1.5:
+ *   - Strict Wayland display socket matching (ONLY cutefish-<digits> or wayland-<digits>,
+ *     never accidentally picking cutefish-0-shell.control on arbitrary tmpfs readdir order!)
+ *   - Real-time kernel key state via EVIOCGKEY ioctl across all open keyboards so modifiers
+ *     (Ctrl/Alt/Shift/Win) can NEVER get stuck across suspend/resume or SYN_DROPPED
+ *   - Eliminates disruptive 20-second close-all-fds loop; uses /dev/input mtime change
+ *     detection for zero-drop hotplug + SIGHUP clean reopen on resume from sleep
+ *   - Explicit EV_SYN/SYN_DROPPED state reset + bounded diagnostic log (/tmp/gleamd-<uid>.log)
  *
  * Shortcuts:
  *   - Bare Windows/Super tap (<0.55s) -> Gleam Spotlight (/usr/bin/cf-spotlight)
@@ -46,6 +48,7 @@
 #define MAX_KBDS 48
 #define NBITS(x) ((((x) - 1) / (8 * sizeof(unsigned long))) + 1)
 #define TEST_BIT(bit, arr) (((arr)[(bit) / (8 * sizeof(unsigned long))] >> ((bit) % (8 * sizeof(unsigned long)))) & 1UL)
+#define TEST_BYTE_BIT(bit, arr) (((arr)[(bit) / 8] >> ((bit) % 8)) & 1U)
 
 static volatile sig_atomic_t g_reload = 0;
 
@@ -68,11 +71,35 @@ static double mono_now(void) {
 static void log_msg(const char *msg) {
     char path[128];
     snprintf(path, sizeof(path), "/tmp/gleamd-%u.log", (unsigned)getuid());
-    FILE *f = fopen(path, "a");
+    struct stat st;
+    const char *mode = "a";
+    if (stat(path, &st) == 0 && st.st_size > 65536) mode = "w";
+    FILE *f = fopen(path, mode);
     if (!f) return;
     time_t t = time(NULL);
     fprintf(f, "[%ld] %s\n", (long)t, msg);
     fclose(f);
+}
+
+/* Match ONLY genuine Wayland display sockets: cutefish-<digits> or wayland-<digits>.
+ * Rejects cutefish-0-shell.control, *.lock, etc. */
+static bool is_wayland_display_name(const char *name, bool *is_cutefish) {
+    const char *p = NULL;
+    if (strncmp(name, "cutefish-", 9) == 0) {
+        p = name + 9;
+        if (is_cutefish) *is_cutefish = true;
+    } else if (strncmp(name, "wayland-", 8) == 0) {
+        p = name + 8;
+        if (is_cutefish) *is_cutefish = false;
+    } else {
+        return false;
+    }
+    if (!*p) return false;
+    while (*p) {
+        if (!isdigit((unsigned char)*p)) return false;
+        p++;
+    }
+    return true;
 }
 
 /* Ensure forked GUI app always inherits live Cutefish Wayland & DBus session environment */
@@ -87,10 +114,10 @@ static void ensure_session_env(void) {
         snprintf(rtdir, sizeof(rtdir), "%s", cur_rt);
     }
 
-    /* Check if current WAYLAND_DISPLAY actually exists as a live socket; otherwise auto-detect! */
+    /* Validate current WAYLAND_DISPLAY strictly as a genuine Wayland socket */
     const char *wd = getenv("WAYLAND_DISPLAY");
     bool wd_valid = false;
-    if (wd && wd[0]) {
+    if (wd && wd[0] && is_wayland_display_name(wd, NULL)) {
         char sp[256];
         snprintf(sp, sizeof(sp), "%s/%s", rtdir, wd);
         struct stat st;
@@ -98,20 +125,18 @@ static void ensure_session_env(void) {
     }
     if (!wd_valid) {
         DIR *d = opendir(rtdir);
-        char found[128] = {0};
+        char found[260] = {0};
         if (d) {
             struct dirent *ent;
             while ((ent = readdir(d)) != NULL) {
-                if (strncmp(ent->d_name, "cutefish-", 9) == 0 ||
-                    strncmp(ent->d_name, "wayland-", 8) == 0) {
-                    if (strstr(ent->d_name, ".lock")) continue;
-                    char sp[384];
-                    snprintf(sp, sizeof(sp), "%s/%s", rtdir, ent->d_name);
-                    struct stat st;
-                    if (stat(sp, &st) == 0 && S_ISSOCK(st.st_mode)) {
-                        snprintf(found, sizeof(found), "%s", ent->d_name);
-                        if (strncmp(ent->d_name, "cutefish-", 9) == 0) break;
-                    }
+                bool is_cf = false;
+                if (!is_wayland_display_name(ent->d_name, &is_cf)) continue;
+                char sp[384];
+                snprintf(sp, sizeof(sp), "%s/%s", rtdir, ent->d_name);
+                struct stat st;
+                if (stat(sp, &st) == 0 && S_ISSOCK(st.st_mode)) {
+                    snprintf(found, sizeof(found), "%s", ent->d_name);
+                    if (is_cf) break;
                 }
             }
             closedir(d);
@@ -137,6 +162,10 @@ static void ensure_session_env(void) {
 }
 
 static void spawn_cmd(const char *const argv[]) {
+    char msg[192];
+    snprintf(msg, sizeof(msg), "spawn: %s", argv[0]);
+    log_msg(msg);
+
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
@@ -271,7 +300,51 @@ static int open_keyboards(struct pollfd *pfds, int max_n) {
     return count;
 }
 
+static time_t input_dir_mtime(void) {
+    struct stat st;
+    if (stat("/dev/input", &st) == 0) return st.st_mtime;
+    return 0;
+}
+
 static bool is_meta(int c) { return c == KEY_LEFTMETA || c == KEY_RIGHTMETA; }
+
+/* Query real kernel key state across all open keyboards via EVIOCGKEY so
+ * modifiers can NEVER get stuck after suspend/resume, focus changes, or SYN_DROPPED. */
+static void query_kernel_modifiers(struct pollfd *pfds, int n,
+                                   bool *has_meta, bool *has_ctrl,
+                                   bool *has_shift, bool *has_alt,
+                                   bool *any_other_down) {
+    *has_meta = *has_ctrl = *has_shift = *has_alt = false;
+    if (any_other_down) *any_other_down = false;
+
+    uint8_t kstate[(KEY_MAX / 8) + 1];
+    for (int i = 0; i < n; i++) {
+        memset(kstate, 0, sizeof(kstate));
+        if (ioctl(pfds[i].fd, EVIOCGKEY(sizeof(kstate)), kstate) < 0) continue;
+
+        if (TEST_BYTE_BIT(KEY_LEFTMETA, kstate) || TEST_BYTE_BIT(KEY_RIGHTMETA, kstate)) *has_meta = true;
+        if (TEST_BYTE_BIT(KEY_LEFTCTRL, kstate) || TEST_BYTE_BIT(KEY_RIGHTCTRL, kstate)) *has_ctrl = true;
+        if (TEST_BYTE_BIT(KEY_LEFTSHIFT, kstate) || TEST_BYTE_BIT(KEY_RIGHTSHIFT, kstate)) *has_shift = true;
+        if (TEST_BYTE_BIT(KEY_LEFTALT, kstate) || TEST_BYTE_BIT(KEY_RIGHTALT, kstate)) *has_alt = true;
+
+        if (any_other_down && !*any_other_down) {
+            for (int b = 0; b < (int)sizeof(kstate); b++) {
+                uint8_t byte = kstate[b];
+                if (!byte) continue;
+                for (int bit = 0; bit < 8; bit++) {
+                    if (byte & (1U << bit)) {
+                        int code = b * 8 + bit;
+                        if (!is_meta(code)) {
+                            *any_other_down = true;
+                            break;
+                        }
+                    }
+                }
+                if (*any_other_down) break;
+            }
+        }
+    }
+}
 
 int main(void) {
     /* Singleton lock per user so systemd + XDG autostart never run two copies */
@@ -285,41 +358,47 @@ int main(void) {
 
     signal(SIGHUP, on_sighup);
     signal(SIGCHLD, on_sigchld);
-    log_msg("gleamd 1.1.1 started");
+    log_msg("gleamd 1.1.5 started");
 
     HotkeyCfg cfg = load_hotkey_cfg();
-    bool down[KEY_MAX + 1];
-    memset(down, 0, sizeof(down));
     double last_fire = 0.0;
     bool meta_tap_clean = false;
     double meta_down_time = 0.0;
 
     while (1) {
         struct pollfd pfds[MAX_KBDS];
+        time_t dir_mt = input_dir_mtime();
         int n = open_keyboards(pfds, MAX_KBDS);
         if (n == 0) {
             sleep(2);
             continue;
         }
 
-        double last_rescan = mono_now();
         bool need_reopen = false;
 
         while (!need_reopen) {
             if (g_reload) {
                 g_reload = 0;
                 cfg = load_hotkey_cfg();
+                log_msg("SIGHUP received: reloading config & keyboards");
+                need_reopen = true;
+                break;
             }
 
-            int r = poll(pfds, (nfds_t)n, 5000);
+            int r = poll(pfds, (nfds_t)n, 4000);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
 
-            double now = mono_now();
-            if (r == 0 && (now - last_rescan) > 20.0) {
-                break;
+            /* Zero-drop hotplug: only reopen if /dev/input actually changed (USB/BT kbd added/removed) */
+            if (r == 0) {
+                time_t cur_mt = input_dir_mtime();
+                if (cur_mt != dir_mt && cur_mt != 0) {
+                    need_reopen = true;
+                    break;
+                }
+                continue;
             }
 
             for (int i = 0; i < n; i++) {
@@ -337,20 +416,29 @@ int main(void) {
                 }
                 int cnt = (int)(rd / (ssize_t)sizeof(struct input_event));
                 for (int k = 0; k < cnt; k++) {
+                    if (evs[k].type == EV_SYN && evs[k].code == SYN_DROPPED) {
+                        meta_tap_clean = false;
+                        continue;
+                    }
                     if (evs[k].type != EV_KEY) continue;
                     int code = evs[k].code;
                     int val = evs[k].value;
                     if (code < 0 || code > KEY_MAX) continue;
-                    now = mono_now();
+                    double now = mono_now();
 
                     if (val == 1) { /* key down */
-                        down[code] = true;
+                        bool has_meta = false, has_ctrl = false, has_shift = false, has_alt = false;
+                        bool other_down = false;
+                        query_kernel_modifiers(pfds, n, &has_meta, &has_ctrl, &has_shift, &has_alt, &other_down);
+
+                        /* Also include current key-down in case ioctl lags by 1 event */
+                        if (is_meta(code)) has_meta = true;
+                        else if (code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL) has_ctrl = true;
+                        else if (code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT) has_shift = true;
+                        else if (code == KEY_LEFTALT || code == KEY_RIGHTALT) has_alt = true;
+
                         if (is_meta(code)) {
-                            bool other = false;
-                            for (int j = 0; j <= KEY_MAX; j++) {
-                                if (down[j] && !is_meta(j)) { other = true; break; }
-                            }
-                            if (!other) {
+                            if (!other_down) {
                                 meta_tap_clean = true;
                                 meta_down_time = now;
                             } else {
@@ -359,11 +447,6 @@ int main(void) {
                         } else {
                             meta_tap_clean = false;
                         }
-
-                        bool has_meta  = down[KEY_LEFTMETA]  || down[KEY_RIGHTMETA];
-                        bool has_ctrl  = down[KEY_LEFTCTRL]  || down[KEY_RIGHTCTRL];
-                        bool has_shift = down[KEY_LEFTSHIFT] || down[KEY_RIGHTSHIFT];
-                        bool has_alt   = down[KEY_LEFTALT]   || down[KEY_RIGHTALT];
 
                         if (now - last_fire > 0.22) {
                             /* 1. Custom Spotlight Hotkey (default Alt+Space) */
@@ -440,16 +523,14 @@ int main(void) {
                             }
                         }
                         if (is_meta(code)) meta_tap_clean = false;
-                        down[code] = false;
                     }
                 }
             }
         }
 
         for (int i = 0; i < n; i++) close(pfds[i].fd);
-        memset(down, 0, sizeof(down));
         meta_tap_clean = false;
-        if (need_reopen) sleep(2);
+        if (need_reopen) usleep(300000); /* 0.3s settle instead of 2s stall */
     }
     return 0;
 }

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# GleamOS 1.0.2 — Gleam Store (Native Standalone Flathub Store App)
+# Opens flathub.org in a clean, frameless native desktop app window synced to
+# GleamOS Light/Dark Mode (zero browser chrome, 100% live 2,800+ apps, 0 MB idle).
+# Also handles direct .deb / .flatpakref file installs when passed a file path.
+set -euo pipefail
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+
+# If invoked with a local .deb or .flatpakref file, delegate to universal handler
+if [ $# -ge 1 ] && [ -f "$1" ]; then
+    exec /usr/bin/cf-compat run "$1"
+fi
+
+# Ensure Flathub user remote is configured for 1-click installs
+if command -v flatpak >/dev/null 2>&1; then
+    flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
+fi
+
+# Detect GleamOS Light vs Dark Mode so Store matches automatically
+EXTRA_FLAGS=()
+if gdbus call --session --dest org.cutefish.Services \
+    --object-path /org/cutefish/Services/Appearance \
+    --method org.freedesktop.DBus.Properties.Get \
+    org.cutefish.Services.Appearance isDarkMode 2>/dev/null | grep -q "true"; then
+    EXTRA_FLAGS+=(--force-dark-mode)
+fi
+
+PROFILE_DIR="${HOME}/.config/gleam/store-profile"
+mkdir -p "$PROFILE_DIR"
+
+BROWSER="chromium"
+command -v chromium >/dev/null 2>&1 || BROWSER="google-chrome"
+
+exec "$BROWSER" \
+    --app="https://flathub.org/" \
+    --user-data-dir="$PROFILE_DIR" \
+    --class="gleam-store" \
+    --no-first-run \
+    --disable-sync \
+    "${EXTRA_FLAGS[@]}"

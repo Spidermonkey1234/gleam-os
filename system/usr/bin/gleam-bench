@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# GleamOS 1.1 System Flex & Health Card (Win+B / gleam bench)
+set -euo pipefail
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+export GDK_BACKEND=wayland
+
+if [[ "${1:-}" == "--cli" ]]; then
+    VER=$(tr -d ' \r\n' < /etc/gleam/version 2>/dev/null || echo "1.1.1")
+    TIER=$(tr -d ' \r\n' < /run/gleam-tier 2>/dev/null || echo "balanced")
+    MEM_USED=$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d", (t-a)/1024}' /proc/meminfo)
+    MEM_TOT=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)
+    ZRAM=$(awk '/zram0/{printf "%d", $3/1024}' /proc/swaps 2>/dev/null || echo 0)
+    BOOT=$(systemd-analyze 2>/dev/null | head -n1 | sed -E 's/.*= //' || echo "fast")
+    CPU=$(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null || echo "x86_64")
+    echo "========================================="
+    echo "  GleamOS ${VER} — Live Flex Benchmark"
+    echo "========================================="
+    echo "  RAM Used : ${MEM_USED} MB / ${MEM_TOT} MB (vs ~4,000 MB Win11)"
+    echo "  ZRAM Pool: ${ZRAM} MB (zstd compressed)"
+    echo "  Boot Time: ${BOOT}"
+    echo "  HW Tier  : ${TIER}"
+    echo "  CPU      : ${CPU}"
+    echo "  Privacy  : 0 Telemetry | 0 Ads | \$0 Open Source"
+    echo "========================================="
+    exit 0
+fi
+
+exec /usr/libexec/cutefish-compat/gleam-bench-ui "$@"

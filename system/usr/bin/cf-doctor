@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# cf-doctor — Self-Healing Hardware, Audio, Wi-Fi, Package & Performance Doctor for GleamOS 1.1
+
+MODE="${1:-check}"
+
+echo "=== GleamOS 1.1 Self-Healing System Doctor ==="
+
+# 1. Hardware Tier & GPU Detection
+TIER=$(cat /run/gleam-tier 2>/dev/null || echo "balanced")
+GPU_LINE=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 || echo "Unknown")
+echo "[TIER] Adaptive hardware profile: $TIER"
+echo "[GPU]  $GPU_LINE"
+if echo "$GPU_LINE" | grep -qi nvidia; then
+    if lsmod | grep -q '^nvidia'; then
+        echo "  OK: NVIDIA kernel driver loaded."
+    else
+        echo "  NOTE: NVIDIA GPU using open nouveau driver."
+        if [[ "$MODE" == "--fix" ]]; then
+            echo "  Installing NVIDIA driver + Wayland modeset..."
+            sudo apt-get update
+            sudo apt-get install -y -o Dpkg::Options::="--force-confold" nvidia-driver firmware-misc-nonfree || true
+            echo "options nvidia-drm modeset=1 fbdev=1" | sudo tee /etc/modprobe.d/nvidia-wayland.conf >/dev/null
+            sudo update-initramfs -u || true
+            echo "  Done! Reboot to activate NVIDIA acceleration."
+        else
+            echo "  Tip: run 'gleam doctor --fix' to install proprietary NVIDIA drivers (Kepler+)."
+        fi
+    fi
+fi
+
+# 2. ZRAM & EarlyOOM Check
+if swapon --show 2>/dev/null | grep -q zram; then
+    ZSZ=$(awk '/zram0/{printf "%d MB", $3/1024}' /proc/swaps 2>/dev/null || echo "active")
+    echo "[RAM]  ZRAM compressed swap (zstd): ACTIVE ($ZSZ)"
+else
+    echo "[RAM]  ZRAM compressed swap: INACTIVE"
+    if [[ "$MODE" == "--fix" ]]; then
+        sudo systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
+    fi
+fi
+if systemctl is-active --quiet earlyoom.service 2>/dev/null; then
+    echo "[RAM]  earlyoom freeze guard: ACTIVE"
+else
+    echo "[RAM]  earlyoom freeze guard: inactive"
+    if [[ "$MODE" == "--fix" ]] && systemctl list-unit-files earlyoom.service >/dev/null 2>&1; then
+        sudo systemctl enable --now earlyoom.service || true
+    fi
+fi
+
+# 3. Audio (PipeWire / WirePlumber) Health
+if systemctl --user is-active --quiet pipewire.service 2>/dev/null; then
+    echo "[AUDIO] PipeWire audio engine: ACTIVE"
+else
+    echo "[AUDIO] PipeWire audio engine: inactive"
+    if [[ "$MODE" == "--fix" ]]; then
+        systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || true
+        echo "  Restarted PipeWire & WirePlumber audio services."
+    fi
+fi
+
+# 4. Wi-Fi & NetworkManager Health
+if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+    echo "[NET]  NetworkManager: ACTIVE"
+else
+    echo "[NET]  NetworkManager: inactive"
+    if [[ "$MODE" == "--fix" ]]; then
+        sudo systemctl restart NetworkManager.service 2>/dev/null || true
+    fi
+fi
+if [[ -f /etc/NetworkManager/conf.d/99-wifi-low-latency.conf ]]; then
+    echo "[NET]  Wi-Fi low-latency mode: ENABLED"
+fi
+
+# 5. Hotkey & Clipboard Daemons
+if systemctl --user is-active --quiet cutefish-spotlight-hotkey.service 2>/dev/null; then
+    echo "[KEYS] gleamd C hotkey daemon: ACTIVE"
+else
+    echo "[KEYS] gleamd C hotkey daemon: inactive"
+    if [[ "$MODE" == "--fix" ]]; then
+        systemctl --user enable --now cutefish-spotlight-hotkey.service 2>/dev/null || true
+    fi
+fi
+if systemctl --user is-active --quiet gleam-clipboard.service 2>/dev/null; then
+    echo "[CLIP] Wayland clipboard watcher: ACTIVE"
+else
+    echo "[CLIP] Wayland clipboard watcher: inactive"
+    if [[ "$MODE" == "--fix" ]]; then
+        systemctl --user enable --now gleam-clipboard.service 2>/dev/null || true
+    fi
+fi
+
+# 6. SSD / eMMC TRIM Timer
+if systemctl is-enabled --quiet fstrim.timer 2>/dev/null; then
+    echo "[DISK] Periodic TRIM (fstrim.timer): ENABLED"
+else
+    echo "[DISK] Periodic TRIM (fstrim.timer): disabled"
+    if [[ "$MODE" == "--fix" ]]; then
+        sudo systemctl enable --now fstrim.timer 2>/dev/null || true
+    fi
+fi
+
+# 7. Package Manager & Flathub Self-Healing
+if [[ "$MODE" == "--fix" ]]; then
+    echo "[PKG]  Repairing dpkg/apt state & refreshing Flathub remote..."
+    sudo dpkg --configure -a 2>/dev/null || true
+    sudo apt-get install -f -y -o Dpkg::Options::="--force-confold" 2>/dev/null || true
+    sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
+    flatpak repair --user 2>/dev/null || true
+    /usr/bin/cf-compat stop all >/dev/null 2>&1 || true
+    echo "  Repaired package state, Flathub remote, and cleared idle compat runtimes."
+fi
+
+# 8. Sleep & Deep S3 Standby Health Check
+if [[ -r /sys/power/mem_sleep ]]; then
+    MSLEEP=$(cat /sys/power/mem_sleep 2>/dev/null || echo "unknown")
+    echo "[SLEEP] Kernel sleep modes: $MSLEEP"
+    if echo "$MSLEEP" | grep -q '\[s2idle\]' && echo "$MSLEEP" | grep -qw 'deep'; then
+        echo "  WARNING: Using warm s2idle instead of ACPI S3 deep sleep!"
+        if [[ "$MODE" == "--fix" ]]; then
+            echo deep | sudo tee /sys/power/mem_sleep >/dev/null 2>&1 || true
+            echo "  Switched active sleep mode to 'deep' (fans will power off cleanly)."
+        else
+            echo "  Tip: run 'gleam doctor --fix' to switch to deep S3 sleep."
+        fi
+    fi
+fi
+INHIB=$(systemd-inhibit --list --mode=block --no-legend 2>/dev/null | grep -iE 'sleep|idle|lid' | head -n 3 || true)
+if [[ -n "$INHIB" ]]; then
+    echo "[SLEEP] Active sleep blockers:"
+    echo "$INHIB" | sed 's/^/  /'
+fi
+
+# 9. Chromebook Elan Touchpad I2C Power & Calibration Check
+if [[ -e /sys/bus/i2c/devices/i2c-ELAN0000:00/power/control ]]; then
+    PM=$(cat /sys/bus/i2c/devices/i2c-ELAN0000:00/power/control 2>/dev/null || echo "?")
+    echo "[INPUT] Chromebook Elan I2C touchpad detected (power/control=$PM)"
+    if [[ "$MODE" == "--fix" ]]; then
+        sudo sh -c 'echo on > /sys/bus/i2c/devices/i2c-ELAN0000:00/power/control' 2>/dev/null || true
+        sudo sh -c 'echo 1 > /sys/bus/i2c/devices/i2c-ELAN0000:00/calibrate' 2>/dev/null || true
+        echo "  Applied power/control=on and recalibrated capacitive sensor."
+    fi
+fi
+
+# 9. Top Resource Users ("Why is my PC busy?")
+echo ""
+echo "=== Top 5 CPU Processes ==="
+ps -eo comm,%cpu,%mem --sort=-%cpu | head -n 6
+echo "=== Top 5 RAM Processes ==="
+ps -eo comm,%mem,rss --sort=-%mem | head -n 6

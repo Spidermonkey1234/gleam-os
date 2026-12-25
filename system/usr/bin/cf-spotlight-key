@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# cf-spotlight-key — Customize the global hotkey for Cutefish Flow Spotlight Search
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cutefish-flow"
+CONF_FILE="$CONF_DIR/spotlight-hotkey.conf"
+mkdir -p "$CONF_DIR"
+
+usage() {
+    cat <<'EOF'
+cf-spotlight-key — Configure Spotlight Search Custom Hotkey
+
+Usage:
+  cf-spotlight-key show              Show current Spotlight hotkey (default: Alt+Space)
+  cf-spotlight-key set <Combo>       Set custom hotkey (e.g. Alt+Space, Super+Space, Ctrl+Space, F12)
+  cf-spotlight-key reset             Reset hotkey to Alt+Space
+EOF
+}
+
+reload_daemon() {
+    if systemctl --user is-active --quiet cutefish-spotlight-hotkey.service 2>/dev/null; then
+        systemctl --user kill -s HUP cutefish-spotlight-hotkey.service 2>/dev/null \
+            || systemctl --user restart cutefish-spotlight-hotkey.service 2>/dev/null || true
+    else
+        systemctl --user enable --now cutefish-spotlight-hotkey.service 2>/dev/null || true
+    fi
+}
+
+case "${1:-show}" in
+    show)
+        if [[ -f "$CONF_FILE" ]]; then
+            echo "Current Spotlight hotkey: $(cat "$CONF_FILE")"
+        else
+            echo "Current Spotlight hotkey: Alt+Space (default)"
+        fi
+        ;;
+    set)
+        if [[ $# -lt 2 ]]; then
+            echo "Error: specify a hotkey combo, e.g.: cf-spotlight-key set Super+Space" >&2
+            exit 1
+        fi
+        echo "$2" > "$CONF_FILE"
+        reload_daemon
+        echo "Spotlight hotkey updated to: $2"
+        notify-send --app-name="Spotlight" "Hotkey Updated" "Press $2 to open Spotlight Search." 2>/dev/null || true
+        ;;
+    reset)
+        echo "Alt+Space" > "$CONF_FILE"
+        reload_daemon
+        echo "Spotlight hotkey reset to: Alt+Space"
+        ;;
+    *)
+        usage
+        ;;
+esac

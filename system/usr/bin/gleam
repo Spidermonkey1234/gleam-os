@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# gleam — Unified CLI for GleamOS 1.2 ("One desktop. Every app.")
+
+usage() {
+    cat <<'EOF'
+GleamOS 1.2 — Unified Command-Line Interface
+
+Usage:
+  gleam status                          Show universal app runtime status & RAM usage
+  gleam run <file> [args...]            Launch Linux, Windows, Android, macOS, or archive files
+  gleam enable <layer>                  Setup: linux | distrobox | windows | gaming | android | macos
+  gleam stop [all|windows|android|macos] Stop idle runtimes to reclaim RAM
+  gleam clean                           Clear temporary caches
+  gleam focus <run|freeze|unfreeze>     Freeze background apps while gaming (0% CPU/IO)
+  gleam boost [on|off|toggle|run <cmd>] Auto Game Boost (Win+G: Lite mode + freeze + GameMode)
+  gleam bench [--cli]                   Live RAM vs Windows 11 Flex & System Health Card (Win+B)
+  gleam clip                            Open Clipboard History Manager (Win+V)
+  gleam shot [--full]                   Smart Screenshot to ~/Pictures/Screenshots + Clipboard (Win+Shift+S)
+  gleam webapps                         Turn any website into a standalone Dock app (0 MB idle)
+  gleam welcome                         Open First-Boot Welcome & Starter Packs
+  gleam doctor [--fix]                  Self-healing hardware, audio, Wi-Fi, GPU & ZRAM doctor
+  gleam spotlight                       Open native liquid-glass Gleam Search (Win / Alt+Space)
+  gleam store                           Open Gleam Store (Flathub & APT apps)
+  gleam update [check|apply|rollback]   1-click OTA updates with automatic rollback snapshots
+  gleam lite [on|off|toggle|status]     Toggle Lite / Max-FPS Mode (old PCs & gaming)
+  gleam glass                           Open Advanced Liquid Glass & Dock Settings
+  gleam wallpaper                       Open 4K Static & Live Video Wallpaper Studio
+  gleam key <show|set|reset> [Combo]    Customize global Spotlight hotkey
+  gleam boot                            Open Dual-Boot Order & Windows Sandbox UI
+  gleam sandbox [status|enable|disable] Toggle Windows (.exe) App Folder Sandbox
+  gleam gpu [status|install]            Check GPU drivers & 1-click NVIDIA driver setup
+  gleam bug                             1-click Bug Reporter (copies diagnostics + opens GitHub Issue)
+  gleam boot-win                        One-shot reboot into Windows (returns to GleamOS next boot)
+EOF
+}
+
+case "${1:-}" in
+    status|run|enable|stop|clean)
+        exec /usr/bin/cf-compat "$@"
+        ;;
+    focus)
+        shift; exec /usr/bin/cf-focus "$@" ;;
+    boost|game)
+        shift; exec /usr/bin/gleam-boost "$@" ;;
+    bench|flex|stats)
+        shift; exec /usr/bin/gleam-bench "$@" ;;
+    clip|clipboard)
+        shift; exec /usr/bin/gleam-clip "$@" ;;
+    shot|screenshot)
+        shift; exec /usr/bin/gleam-shot "$@" ;;
+    webapps|webapp|pwa)
+        shift; exec /usr/bin/gleam-webapps "$@" ;;
+    welcome|setup)
+        shift; exec /usr/bin/gleam-welcome "$@" ;;
+    doctor|fix|repair)
+        shift; exec /usr/bin/cf-doctor "$@" ;;
+    spotlight|search)
+        shift; exec /usr/bin/cf-spotlight "$@" ;;
+    store|shop|apps)
+        shift; exec /usr/bin/gleam-store "$@" ;;
+    update|upgrade)
+        shift; exec /usr/bin/gleam-update "$@" ;;
+    rollback)
+        exec /usr/bin/gleam-update rollback ;;
+    lite|fast|performance)
+        shift; exec /usr/bin/gleam-lite "$@" ;;
+    glass|appearance|blur)
+        shift; exec /usr/bin/gleam-glass "$@" ;;
+    wallpaper|wp)
+        shift; exec /usr/bin/gleam-wallpaper "$@" ;;
+    key|hotkey)
+        shift; exec /usr/bin/cf-spotlight-key "$@" ;;
+    boot|dualboot)
+        shift; exec /usr/bin/gleam-boot "$@" ;;
+    sandbox|wine-sandbox)
+        shift; exec /usr/bin/gleam-wine-sandbox "$@" ;;
+    gpu|drivers|nvidia)
+        shift; exec /usr/bin/gleam-gpu "$@" ;;
+    bug|report)
+        shift; exec /usr/bin/gleam-bug-report "$@" ;;
+    boot-win|windows)
+        shift; exec /usr/bin/cf-boot-win "$@" ;;
+    -h|--help|"")
+        usage ;;
+    *)
+        echo "Unknown gleam command: $1" >&2
+        usage
+        exit 1 ;;
+esac

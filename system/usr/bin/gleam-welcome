@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# GleamOS 1.1 First-Boot Welcome & Starter Pack Installer
+set -euo pipefail
+
+source /usr/libexec/cutefish-compat/common.sh
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+export GDK_BACKEND=wayland
+
+UI="/usr/libexec/cutefish-compat/gleam-welcome-ui"
+DONE_FLAG="${HOME}/.config/gleam/welcome-done"
+
+case "${1:-}" in
+    --autostart)
+        # Never pop up Welcome inside the Live ISO installer session
+        if [[ -d /run/live/medium ]] || [[ "$(whoami)" == "gleam" && -f /usr/share/applications/cutefish-installer.desktop && -d /run/live ]]; then
+            exit 0
+        fi
+        if [[ -f "$DONE_FLAG" ]]; then
+            exit 0
+        fi
+        sleep 2
+        exec "$UI"
+        ;;
+    install-pack)
+        PACK="${2:-everyday}"
+        case "$PACK" in
+            everyday)
+                cf_run_in_terminal "GleamOS — Everyday Essentials Pack" bash -c '
+                    set -euo pipefail
+                    echo "Installing Everyday Essentials (VLC, LibreOffice, Firefox)..."
+                    sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
+                    sudo apt-get update
+                    sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends vlc libreoffice firefox-esr || true
+                    echo ""
+                    echo "=== Everyday Essentials Pack Ready! ==="
+                '
+                ;;
+            gaming)
+                exec /usr/libexec/cutefish-compat/handle-windows.sh --setup-gaming
+                ;;
+            creator)
+                cf_run_in_terminal "GleamOS — Creator Studio Pack" bash -c '
+                    set -euo pipefail
+                    echo "Installing Creator Studio (GIMP, Kdenlive, Audacity, OBS Studio) via Flathub..."
+                    flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+                    flatpak install --user -y flathub org.gimp.GIMP org.kde.kdenlive org.audacityteam.Audacity com.obsproject.Studio || true
+                    echo ""
+                    echo "=== Creator Studio Pack Ready! ==="
+                '
+                ;;
+            dev)
+                cf_run_in_terminal "GleamOS — Developer Pack" bash -c '
+                    set -euo pipefail
+                    echo "Installing Developer Pack (Git, Build Tools, Python3, Node.js, VSCodium)..."
+                    sudo apt-get update
+                    sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends git build-essential python3-pip python3-venv nodejs npm curl || true
+                    flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+                    flatpak install --user -y flathub com.vscodium.codium || true
+                    echo ""
+                    echo "=== Developer Pack Ready! ==="
+                '
+                ;;
+            *)
+                echo "Unknown pack: $PACK" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    *)
+        exec "$UI"
+        ;;
+esac

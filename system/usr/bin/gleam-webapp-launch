@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Launch a Gleam Web App in standalone frameless Chromium --app mode (0 MB idle RAM)
+set -euo pipefail
+
+URL="${1:-}"
+SLUG="${2:-webapp}"
+if [[ -z "$URL" ]]; then
+    echo "Usage: gleam-webapp-launch <url> [slug]" >&2
+    exit 1
+fi
+
+PROFILE_DIR="${HOME}/.local/share/gleam-webapps/${SLUG}"
+mkdir -p "$PROFILE_DIR"
+
+BROWSER=""
+for cand in chromium chromium-browser google-chrome brave-browser; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        BROWSER="$cand"
+        break
+    fi
+done
+
+if [[ -z "$BROWSER" ]]; then
+    exec xdg-open "$URL"
+fi
+
+FLAGS=(
+    "--app=${URL}"
+    "--class=gleam-webapp-${SLUG}"
+    "--user-data-dir=${PROFILE_DIR}"
+    "--ozone-platform-hint=auto"
+    "--no-first-run"
+    "--disable-features=Translate"
+)
+
+exec "$BROWSER" "${FLAGS[@]}"

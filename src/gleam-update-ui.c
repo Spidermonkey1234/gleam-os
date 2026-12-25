@@ -224,6 +224,12 @@ static void on_file_clicked(GtkButton *btn, gpointer user_data) {
     gtk_widget_destroy(dlg);
 }
 
+static void on_bug_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn; (void)user_data;
+    int r = system("/usr/bin/gleam-bug-report >/dev/null 2>&1 &");
+    (void)r;
+}
+
 static void on_source_clicked(GtkButton *btn, gpointer user_data) {
     (void)btn;
     UpdaterUI *ui = (UpdaterUI *)user_data;
@@ -389,6 +395,11 @@ int main(int argc, char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(ui.rollback_btn), "warn-link");
     g_signal_connect(ui.rollback_btn, "clicked", G_CALLBACK(on_rollback_clicked), &ui);
     gtk_box_pack_start(GTK_BOX(ftr), ui.rollback_btn, FALSE, FALSE, 0);
+
+    GtkWidget *bug_btn = gtk_button_new_with_label("Report a Bug...");
+    gtk_style_context_add_class(gtk_widget_get_style_context(bug_btn), "link-btn");
+    g_signal_connect(bug_btn, "clicked", G_CALLBACK(on_bug_clicked), &ui);
+    gtk_box_pack_end(GTK_BOX(ftr), bug_btn, FALSE, FALSE, 0);
 
     GtkWidget *src_btn = gtk_button_new_with_label("Source...");
     gtk_style_context_add_class(gtk_widget_get_style_context(src_btn), "link-btn");
