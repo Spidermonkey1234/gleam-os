@@ -13,6 +13,7 @@ A fast, lightweight, **liquid-glass Linux desktop** built on **Debian 13 (Trixie
 <br />
 
 [![Latest Release](https://img.shields.io/github/v/release/Spidermonkey1234/gleam-os?style=for-the-badge&logo=github&color=2B8ADA&label=Latest%20Release)](https://github.com/Spidermonkey1234/gleam-os/releases/latest)
+[![Join Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/AKMgthDxMZ)
 [![Watch Trailer](https://img.shields.io/badge/YouTube-Official%20Trailer-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/p-rgWZuPN74)
 [![Watch Short](https://img.shields.io/badge/Shorts-32s%20Overview-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/shorts/bEM32MefyRo)
 [![Debian 13](https://img.shields.io/badge/Base-Debian%2013%20Trixie-A81D33?style=for-the-badge&logo=debian&logoColor=white)](https://www.debian.org/)
@@ -235,3 +236,8 @@ Built on **Debian 13 (Trixie)** & **Cutefish Wayland** &bull; Open Source under 
 If GleamOS revived an old laptop or saved you from buying a new PC, consider starring the repo &#11088;
 
 </div>
+
+---
+
+### Community
+- **Official Discord Server:** https://discord.gg/AKMgthDxMZ
