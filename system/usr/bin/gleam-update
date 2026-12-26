@@ -153,26 +153,17 @@ PY
             OLD_LOGO_SUM=$(sha256sum /usr/share/plymouth/themes/cutefish-logo/logo.png 2>/dev/null | awk "{print \$1}" || echo "")
 
             sudo tar -C / --no-same-owner -xzf "$TMP_DIR/$TAR"
+            sudo chmod 0440 /etc/sudoers.d/10-gleam-pwfeedback 2>/dev/null || true
             sudo sed -i "s/\r$//" /usr/bin/gleam* /usr/bin/cf-* /etc/xdg/mimeapps.list /etc/gleam/* \
                 /etc/sysctl.d/* /etc/udev/rules.d/* /etc/systemd/system/gleam-*.service \
                 /etc/systemd/zram-generator.conf /etc/systemd/sleep.conf.d/* /etc/systemd/logind.conf.d/* \
+                /etc/modprobe.d/gleam-*.conf /etc/chromium.d/cutefish-flow-perf \
                 /usr/lib/systemd/system-sleep/99-gleam-sleep.sh \
                 /usr/libexec/cutefish-compat/*.sh \
                 /usr/lib/systemd/user/gleam-* /usr/lib/systemd/user/cutefish-* 2>/dev/null || true
             sudo chmod 0755 /usr/bin/cf-* /usr/bin/gleam* \
                 /usr/lib/systemd/system-sleep/99-gleam-sleep.sh \
-                /usr/libexec/cutefish-compat/*.sh \
-                /usr/libexec/cutefish-compat/gleamd \
-                /usr/libexec/cutefish-compat/spotlight-hotkey-daemon.py \
-                /usr/libexec/cutefish-compat/cf-spotlight-ui \
-                /usr/libexec/cutefish-compat/gleam-wallpaper-daemon \
-                /usr/libexec/cutefish-compat/gleam-wallpaper-ui \
-                /usr/libexec/cutefish-compat/gleam-update-ui \
-                /usr/libexec/cutefish-compat/gleam-clip-ui \
-                /usr/libexec/cutefish-compat/gleam-webapps-ui \
-                /usr/libexec/cutefish-compat/gleam-welcome-ui \
-                /usr/libexec/cutefish-compat/gleam-bench-ui \
-                /usr/libexec/cutefish-compat/gleam-glass-ui 2>/dev/null || true
+                /usr/libexec/cutefish-compat/* 2>/dev/null || true
 
             sudo rm -f /etc/udev/rules.d/90-cutefish-spotlight-input.rules
             sudo systemctl daemon-reload 2>/dev/null || true
@@ -193,6 +184,9 @@ PY
             sudo gtk-update-icon-cache -f -q /usr/share/icons/Cutefish 2>/dev/null || true
             sudo gtk-update-icon-cache -f -q /usr/share/icons/hicolor 2>/dev/null || true
             systemctl --user daemon-reload 2>/dev/null || true
+            pkill -u "$UID" -f 'wl-paste.*--no-newline' 2>/dev/null || true
+            pkill -u "$UID" -f 'gleam-clip-watch\.sh' 2>/dev/null || true
+            systemctl --user restart gleam-clipboard.service 2>/dev/null || true
             systemctl --user enable --now gleam-clipboard.service gleam-update-notify.timer 2>/dev/null || true
             pkill -u "$UID" -x gleamd 2>/dev/null || true
             systemctl --user restart cutefish-spotlight-hotkey.service 2>/dev/null || nohup /usr/libexec/cutefish-compat/gleamd >/dev/null 2>&1 &
@@ -250,20 +244,12 @@ PY
 
             OLD_LOGO_SUM=$(sha256sum /usr/share/plymouth/themes/cutefish-logo/logo.png 2>/dev/null | awk "{print \$1}" || echo "")
             sudo tar -C / --no-same-owner -xzf "$FILE"
+            sudo chmod 0440 /etc/sudoers.d/10-gleam-pwfeedback 2>/dev/null || true
             sudo sed -i "s/\r$//" /usr/bin/gleam* /usr/bin/cf-* /etc/xdg/mimeapps.list /usr/libexec/cutefish-compat/*.sh 2>/dev/null || true
-            sudo chmod 0755 /usr/bin/cf-* /usr/bin/gleam* \
-                /usr/libexec/cutefish-compat/*.sh \
-                /usr/libexec/cutefish-compat/gleamd \
-                /usr/libexec/cutefish-compat/spotlight-hotkey-daemon.py \
-                /usr/libexec/cutefish-compat/cf-spotlight-ui \
-                /usr/libexec/cutefish-compat/gleam-wallpaper-daemon \
-                /usr/libexec/cutefish-compat/gleam-wallpaper-ui \
-                /usr/libexec/cutefish-compat/gleam-update-ui \
-                /usr/libexec/cutefish-compat/gleam-clip-ui \
-                /usr/libexec/cutefish-compat/gleam-webapps-ui \
-                /usr/libexec/cutefish-compat/gleam-welcome-ui \
-                /usr/libexec/cutefish-compat/gleam-bench-ui \
-                /usr/libexec/cutefish-compat/gleam-glass-ui 2>/dev/null || true
+            sudo chmod 0755 /usr/bin/cf-* /usr/bin/gleam* /usr/libexec/cutefish-compat/* 2>/dev/null || true
+            if [ -x /usr/libexec/cutefish-compat/gleam-post-update.sh ]; then
+                sudo bash /usr/libexec/cutefish-compat/gleam-post-update.sh || true
+            fi
             sudo rm -f /usr/share/backgrounds/cutefishos/default.jpg
             sudo update-mime-database /usr/share/mime 2>/dev/null || true
             sudo update-desktop-database /usr/share/applications 2>/dev/null || true

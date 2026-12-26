@@ -12,6 +12,8 @@
  */
 
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -24,6 +26,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -299,8 +302,13 @@ static bool init_mpv(App *app, const char *video_path) {
 
     mpv_set_option_string(app->mpv, "vo", "libmpv");
     mpv_set_option_string(app->mpv, "profile", "fast");
-    mpv_set_option_string(app->mpv, "hwdec", "auto");
+    mpv_set_option_string(app->mpv, "hwdec", "auto-safe");
     mpv_set_option_string(app->mpv, "hwdec-codecs", "all");
+    mpv_set_option_string(app->mpv, "vf", "fps=24");
+    mpv_set_option_string(app->mpv, "scale", "bilinear");
+    mpv_set_option_string(app->mpv, "dscale", "bilinear");
+    mpv_set_option_string(app->mpv, "cscale", "bilinear");
+    mpv_set_option_string(app->mpv, "vd-lavc-threads", "2");
     mpv_set_option_string(app->mpv, "loop-file", "inf");
     mpv_set_option_string(app->mpv, "audio", "no");
     mpv_set_option_string(app->mpv, "vid", "1");
@@ -357,6 +365,35 @@ static void render_frame(App *app) {
     mpv_render_context_render(app->mpv_gl, params);
     eglSwapBuffers(app->egl_display, app->egl_surface);
     mpv_render_context_report_swap(app->mpv_gl);
+}
+
+static bool heavy_game_running(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return false;
+    bool found = false;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        char path[64], comm[64] = {0};
+        snprintf(path, sizeof(path), "/proc/%s/comm", ent->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof(comm), f)) {
+            for (char *p = comm; *p; p++) *p = (char)tolower((unsigned char)*p);
+            if (strstr(comm, "sober") || strstr(comm, "roblox") ||
+                strstr(comm, "wineserver") || strstr(comm, "gamescope") ||
+                strstr(comm, "waydroid") || strstr(comm, "blender") ||
+                strstr(comm, "obs") || strstr(comm, "minecraft") ||
+                strstr(comm, "prismlauncher") || strstr(comm, "retroarch") ||
+                strstr(comm, "steam_app") || strstr(comm, "proton")) {
+                found = true;
+            }
+        }
+        fclose(f);
+        if (found) break;
+    }
+    closedir(d);
+    return found;
 }
 
 int main(int argc, char **argv) {
@@ -451,6 +488,9 @@ int main(int argc, char **argv) {
     pfds[1].fd = app.wakeup_fd;
     pfds[1].events = POLLIN;
 
+    time_t last_game_check = 0;
+    bool auto_paused = false;
+
     while (app.running && !g_quit) {
         while (wl_display_prepare_read(app.display) != 0) {
             wl_display_dispatch_pending(app.display);
@@ -471,6 +511,18 @@ int main(int argc, char **argv) {
             (void)r;
         }
 
+        /* Auto-pause live wallpaper whenever a game or heavy 3D app is active (0.0% wallpaper GPU!) */
+        time_t now_s = time(NULL);
+        if (now_s - last_game_check >= 2) {
+            last_game_check = now_s;
+            bool should_pause = heavy_game_running();
+            if (should_pause != auto_paused && app.mpv) {
+                auto_paused = should_pause;
+                int flag = auto_paused ? 1 : 0;
+                mpv_set_property_async(app.mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
+            }
+        }
+
         if (g_reload) {
             g_reload = 0;
             char next_vid[1024];
@@ -488,7 +540,9 @@ int main(int argc, char **argv) {
             if (!ev || ev->event_id == MPV_EVENT_NONE) break;
         }
 
-        render_frame(&app);
+        if (!auto_paused) {
+            render_frame(&app);
+        }
     }
 
     if (app.mpv_gl) mpv_render_context_free(app.mpv_gl);

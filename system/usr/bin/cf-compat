@@ -13,15 +13,24 @@ Usage:
   cf-compat run <file> [args...]            Run/install .AppImage .deb .rpm .flatpakref
                                             .exe .msi .bat .cmd .lnk .apk .xapk .apkm
                                             .dmg .pkg .app .zip .7z .rar .tar.* .iso
-  cf-compat enable <layer>                  Setup: linux | distrobox | windows | gaming | android | macos
+  cf-compat enable <layer>                  Setup: linux | distrobox | windows | gaming | android | android-gapps | macos
   cf-compat stop [all|windows|android|macos] Stop idle/running compatibility runtimes to reclaim RAM
   cf-compat clean                           Clear temporary caches
 EOF
 }
 
+decode_target_uri() {
+    local raw="$1"
+    if [[ "$raw" == file://* ]]; then
+        python3 -c 'import sys, urllib.parse; u = urllib.parse.urlparse(sys.argv[1]); print(urllib.parse.unquote(u.path))' "$raw" 2>/dev/null || printf '%s\n' "${raw#file://}"
+    else
+        printf '%s\n' "$raw"
+    fi
+}
+
 cmd_status() {
-    echo "GleamOS 1.0 — Universal App Compatibility Status"
-    echo "------------------------------------------------"
+    echo "GleamOS 1.2.2 — Universal App Compatibility Status"
+    echo "--------------------------------------------------"
 
     local fp_state="not installed"
     command -v flatpak >/dev/null 2>&1 && fp_state="ready (0 MB idle)"
@@ -36,12 +45,14 @@ cmd_status() {
     printf "  %-16s %s\n" "PC Gaming:" "$gm_state"
 
     if command -v wine >/dev/null 2>&1; then
+        local w32="64-bit"
+        dpkg -s wine32:i386 >/dev/null 2>&1 && w32="32+64-bit"
         local win_kb
-        win_kb=$(cf_rss_kb_for_pattern "wineserver|wine64|\\.exe")
+        win_kb=$(cf_rss_kb_for_pattern "wineserver|wine64|wine32|\\.exe")
         if (( win_kb > 0 )); then
-            printf "  %-16s running (%d MB RAM)\n" "Windows (Wine):" "$((win_kb / 1024))"
+            printf "  %-16s running (%d MB RAM, %s)\n" "Windows (Wine):" "$((win_kb / 1024))" "$w32"
         else
-            printf "  %-16s ready (0 MB idle)\n" "Windows (Wine):"
+            printf "  %-16s ready (0 MB idle, %s)\n" "Windows (Wine):" "$w32"
         fi
     else
         printf "  %-16s not installed (run: cf-compat enable windows)\n" "Windows (Wine):"
@@ -77,7 +88,8 @@ cmd_run() {
         echo "Error: missing file path." >&2
         exit 1
     fi
-    local target="$1"
+    local target
+    target=$(decode_target_uri "$1")
     shift
     local lower="${target,,}"
 
@@ -97,8 +109,8 @@ cmd_run() {
     printf '%s\n' "$now_s" > "$deb_file"
 
     case "$lower" in
-        appstream://*|*.appimage|*.flatpakref|*.flatpak|*.deb|*.rpm|*.sh|*.run|*.bin|*.jar)
-            cf_notify "GleamOS" "Opening $(basename "${target#appstream://}")..."
+        appstream:*|*.appimage|*.flatpakref|*.flatpak|*.deb|*.rpm|*.sh|*.run|*.bin|*.jar)
+            cf_notify "GleamOS" "Opening $(basename "${target#appstream:}")..."
             exec "$CF_LIBEXEC/handle-linux.sh" "$target" "$@"
             ;;
         *.exe|*.msi|*.bat|*.cmd|*.lnk)
@@ -126,14 +138,15 @@ cmd_enable() {
     local layer="${1:-}"
     shift || true
     case "$layer" in
-        linux)     exec "$CF_LIBEXEC/handle-linux.sh" --setup "$@" ;;
-        distrobox) exec "$CF_LIBEXEC/handle-linux.sh" --setup-distrobox "$@" ;;
-        windows)   exec "$CF_LIBEXEC/handle-windows.sh" --setup "$@" ;;
-        gaming)    exec "$CF_LIBEXEC/handle-windows.sh" --setup-gaming "$@" ;;
-        android)   exec "$CF_LIBEXEC/handle-android.sh" --setup "$@" ;;
-        macos)     exec "$CF_LIBEXEC/handle-macos.sh" --setup "$@" ;;
+        linux)         exec "$CF_LIBEXEC/handle-linux.sh" --setup "$@" ;;
+        distrobox)     exec "$CF_LIBEXEC/handle-linux.sh" --setup-distrobox "$@" ;;
+        windows)       exec "$CF_LIBEXEC/handle-windows.sh" --setup "$@" ;;
+        gaming)        exec "$CF_LIBEXEC/handle-windows.sh" --setup-gaming "$@" ;;
+        android)       exec "$CF_LIBEXEC/handle-android.sh" --setup "$@" ;;
+        android-gapps) exec "$CF_LIBEXEC/handle-android.sh" --setup --gapps "$@" ;;
+        macos)         exec "$CF_LIBEXEC/handle-macos.sh" --setup "$@" ;;
         *)
-            echo "Unknown layer: '$layer'. Expected: linux, distrobox, windows, gaming, android, macos" >&2
+            echo "Unknown layer: '$layer'. Expected: linux, distrobox, windows, gaming, android, android-gapps, macos" >&2
             exit 1
             ;;
     esac
@@ -149,8 +162,9 @@ cmd_stop() {
     if [[ "$target" == "all" || "$target" == "android" ]]; then
         if command -v waydroid >/dev/null 2>&1; then
             waydroid session stop 2>/dev/null || true
+            pkill -u "$UID" -f 'waydroid (session|show-full-ui)' 2>/dev/null || true
             if systemctl is-active --quiet waydroid-container.service 2>/dev/null; then
-                pkexec systemctl stop waydroid-container.service 2>/dev/null || true
+                pkexec systemctl stop waydroid-container.service 2>/dev/null || sudo -n systemctl stop waydroid-container.service 2>/dev/null || true
             fi
         fi
     fi

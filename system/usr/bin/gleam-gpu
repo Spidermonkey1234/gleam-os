@@ -1,38 +1,62 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# gleam-gpu — GleamOS 1.2.1 Universal GPU Driver Status & 1-Click NVIDIA Installer
-# Intel & AMD GPUs work out-of-the-box via Mesa 25 + Vulkan + VA-API + firmware-*.
-# For NVIDIA GPUs, this installs the official Debian 13 NVIDIA driver + Vulkan ICD +
-# nvidia-drm.modeset=1 in 1 click (keeping the ISO <2.0 GiB!).
+# gleam-gpu — GleamOS 1.2.2 Smart Generation-Aware GPU Driver Manager
+# - Intel & AMD GPUs: Mesa 25 + Vulkan + VA-API active out of the box
+# - NVIDIA RTX 20/30/40/50 & GTX 16xx: proprietary/open nvidia-driver + Wayland modeset
+# - NVIDIA GTX 9xx / 10xx (Pascal/Maxwell, e.g. GTX 1050 Ti / 1070 / 980): explicitly
+#   selects proprietary nvidia-kernel-dkms (avoids open-kernel regression on Pascal!)
+# - Legacy NVIDIA Tesla/Fermi (GT 9500, GeForce 8/9/200/400/500): keeps safe Nouveau + Lite Mode
 
 GPU_INFO=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' || echo "Unknown GPU")
-echo "=== GleamOS GPU Driver Manager ==="
+echo "=== GleamOS 1.2.2 Smart GPU Driver Manager ==="
 echo "Detected GPU(s):"
 echo "$GPU_INFO" | sed 's/^/  /'
 echo ""
 
 if echo "$GPU_INFO" | grep -qi "nvidia"; then
-    if lsmod 2>/dev/null | grep -qw nvidia; then
+    if lsmod 2>/dev/null | grep -qw '^nvidia'; then
         echo "Status: Proprietary NVIDIA kernel driver is ACTIVE."
         nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || true
         exit 0
     fi
+
+    # Detect legacy Tesla/Fermi cards unsupported by modern NVIDIA driver branches
+    if echo "$GPU_INFO" | grep -qiE 'GeForce [6789][0-9]{3}|GT ?[123456][0-9]{2}\b|G96|G98|GT21[568]|GF10|GF11|NVS [23]100|Quadro FX'; then
+        echo "Status: Legacy NVIDIA GPU detected (Tesla/Fermi architecture)."
+        echo "Modern NVIDIA 550+ drivers dropped support for this card; keeping safe open-source"
+        echo "Nouveau driver + GleamOS Lite Mode (prevents black screens and DKMS build errors)."
+        exit 0
+    fi
+
     echo "Status: Running open-source Nouveau/NVK driver."
     if [[ "${1:-}" == "--install" || "${1:-}" == "install" ]]; then
-        echo "Installing official NVIDIA driver + Vulkan + Wayland DRM modeset..."
+        echo "Note: Your login password will display as **** when typing."
         sudo apt-get update
-        sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
-            linux-headers-amd64 nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
-        sudo mkdir -p /etc/default/grub.d
-        printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT nvidia-drm.modeset=1"\n' \
+        # GTX 9xx / 10xx / MX Pascal & Maxwell MUST use proprietary nvidia-kernel-dkms (NOT open kernel)
+        if echo "$GPU_INFO" | grep -qiE 'GTX (745|750|9[0-9]{2}|10[0-9]{2})|GT 1030|MX[12345][0-9]{2}|TITAN X|Pascal|Maxwell'; then
+            echo "Maxwell/Pascal GPU detected (GTX 9xx/10xx/MX) — installing proprietary nvidia-kernel-dkms + nvidia-driver..."
+            sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
+                linux-headers-amd64 nvidia-kernel-dkms nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree || \
+            sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
+                linux-headers-amd64 nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
+        else
+            echo "Modern RTX / GTX 16xx GPU detected — installing official NVIDIA driver + Vulkan + Wayland DRM modeset..."
+            sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
+                linux-headers-amd64 nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
+        fi
+        sudo mkdir -p /etc/default/grub.d /etc/modprobe.d
+        printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT nvidia-drm.modeset=1 nvidia-drm.fbdev=1"\n' \
             | sudo tee /etc/default/grub.d/97-gleam-nvidia.cfg >/dev/null
-        sudo chmod 0644 /etc/default/grub.d/97-gleam-nvidia.cfg
+        printf 'options nvidia-drm modeset=1 fbdev=1\n' \
+            | sudo tee /etc/modprobe.d/97-gleam-nvidia.conf >/dev/null
+        sudo chmod 0644 /etc/default/grub.d/97-gleam-nvidia.cfg /etc/modprobe.d/97-gleam-nvidia.conf
         sudo update-grub || true
+        sudo update-initramfs -u || true
         echo ""
         echo "NVIDIA driver installed! Reboot once to activate full GPU acceleration."
     else
-        echo "Tip: For maximum gaming FPS & CUDA on NVIDIA, run: gleam gpu install"
+        echo "Tip: For maximum gaming FPS & hardware acceleration, run: gleam gpu install"
     fi
 elif echo "$GPU_INFO" | grep -qiE "amd|ati|radeon"; then
     echo "Status: AMD Radeon/RADV Vulkan + VA-API hardware acceleration is ACTIVE out of the box."

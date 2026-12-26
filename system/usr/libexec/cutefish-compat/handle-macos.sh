@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# GleamOS 1.2.2 — macOS App Layer (Darling Preview)
+# Fixes: Removes missing `jq` dependency (uses built-in python3) + full file:// URI decoding.
+
 # shellcheck source=/usr/libexec/cutefish-compat/common.sh
 source /usr/libexec/cutefish-compat/common.sh
 
@@ -9,6 +12,7 @@ setup_macos() {
         set -euo pipefail
         echo "Setting up Darling (open-source macOS/Darwin translation layer — Preview)."
         echo "Note: macOS CLI tools and simpler apps work best; complex Cocoa/Metal GUI apps are experimental."
+        echo "Note: Your login password will display as **** when typing."
         echo ""
         if command -v darling >/dev/null 2>&1; then
             echo "Darling is already installed."
@@ -19,20 +23,26 @@ setup_macos() {
         trap "rm -rf \"$TMP_DIR\"" EXIT
 
         echo "Checking latest Darling Debian release on GitHub..."
-        DEB_URL=$(curl -fsSL https://api.github.com/repos/darlinghq/darling/releases/latest \
-            | jq -r ".assets[]?.browser_download_url | select(endswith(\".deb\") and contains(\"amd64\"))" \
-            | head -n 1 || true)
+        DEB_URL=$(curl -fsSL https://api.github.com/repos/darlinghq/darling/releases \
+            | python3 -c "
+import json, sys
+for rel in json.load(sys.stdin):
+    for a in rel.get(\"assets\", []):
+        u = a.get(\"browser_download_url\", \"\")
+        if u.endswith(\".deb\") and (\"amd64\" in u or \"x86_64\" in u):
+            print(u); sys.exit(0)
+" 2>/dev/null || true)
 
         if [[ -n "$DEB_URL" ]]; then
             echo "Downloading: $DEB_URL"
-            curl -fL "$DEB_URL" -o "$TMP_DIR/darling.deb"
+            curl -fSL --progress-bar "$DEB_URL" -o "$TMP_DIR/darling.deb"
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "$TMP_DIR/darling.deb"
+            sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends "$TMP_DIR/darling.deb"
             echo ""
             echo "Darling Preview installed! Double-click .dmg or .pkg files, or run: darling shell"
         else
-            echo "No prebuilt amd64 .deb asset found in latest Darling release."
-            echo "You can check https://github.com/darlinghq/darling/releases or build from source."
+            echo "No prebuilt amd64 .deb asset found in Darling GitHub releases."
+            echo "Check https://github.com/darlinghq/darling/releases for updated Debian builds."
             exit 1
         fi
     '
@@ -63,7 +73,7 @@ run_app_bundle() {
     fi
     chmod +x "$bin" 2>/dev/null || true
     cf_notify "macOS Layer (Preview)" "Launching $(basename "$app_dir") via Darling (experimental)..."
-    exec darling shell "$bin"
+    cf_run_in_terminal "macOS App (Darling Preview): $(basename "$app_dir")" darling shell "$bin"
 }
 
 if [[ "${1:-}" == "--setup" ]]; then
@@ -72,6 +82,9 @@ if [[ "${1:-}" == "--setup" ]]; then
 fi
 
 TARGET="$1"
+if [[ "$TARGET" == file://* ]]; then
+    TARGET=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(urllib.parse.urlparse(sys.argv[1]).path))' "$TARGET" 2>/dev/null || echo "${TARGET#file://}")
+fi
 LOWER="${TARGET,,}"
 
 ensure_darling_ready
@@ -98,6 +111,7 @@ case "$LOWER" in
                 cf_run_in_terminal "Install macOS Package (Preview)" darling shell installer -pkg "$PKG_FILE" -target /
             else
                 cf_notify "macOS Layer (Preview)" "Extracted $(basename "$TARGET") to $EXTRACT_DIR (no .app or .pkg found)."
+                xdg-open "$EXTRACT_DIR" >/dev/null 2>&1 || true
             fi
         else
             cf_notify "macOS Layer (Preview)" "Could not extract $(basename "$TARGET"). Unsupported DMG compression."

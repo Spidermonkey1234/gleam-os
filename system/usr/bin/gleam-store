@@ -1,17 +1,29 @@
 #!/usr/bin/env bash
-# GleamOS 1.0.2 — Gleam Store (Native Standalone Flathub Store App)
-# Opens flathub.org in a clean, frameless native desktop app window synced to
-# GleamOS Light/Dark Mode (zero browser chrome, 100% live 2,800+ apps, 0 MB idle).
-# Also handles direct .deb / .flatpakref file installs when passed a file path.
+# GleamOS 1.2.2 — Native GTK3 Gleam Store Launcher & Backend
+# Never opens a broken Chromium wrapper or "Open With: No applications" modal!
 set -euo pipefail
 
+source /usr/libexec/cutefish-compat/common.sh
+
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
 
-# If invoked with a local .deb or .flatpakref file, delegate to universal handler
-if [ $# -ge 1 ] && [ -f "$1" ]; then
-    exec /usr/bin/cf-compat run "$1"
+# Auto-detect genuine Wayland display socket with graceful XWayland fallback
+if [[ -z "${WAYLAND_DISPLAY:-}" || ! "${WAYLAND_DISPLAY}" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
+    WAYLAND_DISPLAY=""
+    for sock in "$XDG_RUNTIME_DIR"/cutefish-[0-9]* "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+        base="$(basename "$sock")"
+        if [[ -S "$sock" && "$base" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
+            WAYLAND_DISPLAY="$base"
+            break
+        fi
+    done
+    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+fi
+if [[ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]]; then
+    export GDK_BACKEND=wayland
+else
+    unset GDK_BACKEND || true
 fi
 
 # Ensure Flathub user remote is configured for 1-click installs
@@ -19,25 +31,95 @@ if command -v flatpak >/dev/null 2>&1; then
     flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
 fi
 
-# Detect GleamOS Light vs Dark Mode so Store matches automatically
-EXTRA_FLAGS=()
-if gdbus call --session --dest org.cutefish.Services \
-    --object-path /org/cutefish/Services/Appearance \
-    --method org.freedesktop.DBus.Properties.Get \
-    org.cutefish.Services.Appearance isDarkMode 2>/dev/null | grep -q "true"; then
-    EXTRA_FLAGS+=(--force-dark-mode)
-fi
-
-PROFILE_DIR="${HOME}/.config/gleam/store-profile"
-mkdir -p "$PROFILE_DIR"
-
-BROWSER="chromium"
-command -v chromium >/dev/null 2>&1 || BROWSER="google-chrome"
-
-exec "$BROWSER" \
-    --app="https://flathub.org/" \
-    --user-data-dir="$PROFILE_DIR" \
-    --class="gleam-store" \
-    --no-first-run \
-    --disable-sync \
-    "${EXTRA_FLAGS[@]}"
+cmd="${1:-ui}"
+case "$cmd" in
+    ui|"")
+        exec /usr/libexec/cutefish-compat/gleam-store-ui
+        ;;
+    install)
+        kind="${2:-flatpak}"
+        id="${3:-}"
+        name="${4:-$id}"
+        url="${5:-}"
+        case "$kind" in
+            flatpak)
+                cf_run_in_terminal "Gleam Store — Installing ${name}" bash -c '
+                    set -euo pipefail
+                    echo "Installing $2 ($1) from Flathub..."
+                    flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
+                    flatpak install --user -y flathub "$1"
+                    update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+                    echo ""
+                    echo "$2 installed! Press the Windows key (Spotlight) or click Refresh in Gleam Store to open."
+                ' _ "$id" "$name"
+                ;;
+            webapp)
+                mkdir -p "$CF_APP_DIR"
+                cat > "$CF_APP_DIR/gleam-webapp-${id}.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=${name}
+Comment=${name} Web App
+Exec=/usr/bin/gleam-webapp-launch ${id} ${url}
+Icon=applications-internet
+Categories=Network;WebBrowser;
+Terminal=false
+EOF
+                update-desktop-database "$CF_APP_DIR" 2>/dev/null || true
+                cf_notify "Web App Installed" "${name} added to Spotlight & Launcher (0 MB idle)."
+                ;;
+            compat)
+                case "$url" in
+                    windows)       exec /usr/bin/cf-compat enable windows ;;
+                    android-gapps) exec /usr/bin/cf-compat enable android-gapps ;;
+                    android)       exec /usr/bin/cf-compat enable android ;;
+                    macos)         exec /usr/bin/cf-compat enable macos ;;
+                    gpu)           cf_run_in_terminal "GleamOS GPU Driver Manager" /usr/bin/gleam-gpu install ;;
+                    vm-tools)      cf_run_in_terminal "GleamOS VirtualBox & VM Tools" /usr/bin/gleam-vm-tools ;;
+                    doctor)        cf_run_in_terminal "GleamOS System Doctor" /usr/bin/cf-doctor --fix ;;
+                    boot)          exec /usr/bin/gleam-boot ;;
+                    osk)           exec /usr/bin/gleam-osk ;;
+                esac
+                ;;
+            apt)
+                cf_run_in_terminal "Gleam Store — Installing ${name}" bash -c '
+                    set -euo pipefail
+                    sudo apt-get update
+                    sudo apt-get install -y "$1"
+                ' _ "$id"
+                ;;
+        esac
+        ;;
+    open)
+        kind="${2:-flatpak}"
+        id="${3:-}"
+        url="${4:-}"
+        case "$kind" in
+            flatpak) nohup flatpak run "$id" >/dev/null 2>&1 </dev/null & ;;
+            webapp)  nohup /usr/bin/gleam-webapp-launch "$id" "$url" >/dev/null 2>&1 </dev/null & ;;
+        esac
+        ;;
+    uninstall)
+        kind="${2:-flatpak}"
+        id="${3:-}"
+        name="${4:-$id}"
+        case "$kind" in
+            flatpak)
+                cf_run_in_terminal "Gleam Store — Removing ${name}" bash -c '
+                    set -euo pipefail
+                    flatpak uninstall --user -y "$1"
+                    update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+                ' _ "$id"
+                ;;
+            webapp)
+                rm -f "$CF_APP_DIR/gleam-webapp-${id}.desktop"
+                update-desktop-database "$CF_APP_DIR" 2>/dev/null || true
+                cf_notify "Removed" "${name} web app removed."
+                ;;
+        esac
+        ;;
+    *)
+        # Invoked with a local file (.deb, .flatpakref, .AppImage) or appstream:// URI
+        exec /usr/bin/cf-compat run "$@"
+        ;;
+esac

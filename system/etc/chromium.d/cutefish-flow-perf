@@ -1,0 +1,15 @@
+# GleamOS 1.2.2 — Adaptive Chromium / Chrome / Electron GPU Flags
+# Fixes grey menus & black windows on NVIDIA Nouveau / Pascal GPUs and Virtual Machines
+# while keeping full hardware video decode + GPU rasterization on Intel & AMD Mesa GPUs.
+if [ -f /run/gleam-vm ]; then
+    export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --disable-gpu-sandbox"
+elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
+    if lsmod 2>/dev/null | grep -qw '^nvidia'; then
+        export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --enable-features=VaapiVideoDecoder"
+    else
+        # Safe software compositing on open-source Nouveau (prevents grey menus/icons on GTX 10xx/9xx!)
+        export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --disable-gpu-compositing"
+    fi
+else
+    export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --enable-gpu-rasterization --enable-zero-copy --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks"
+fi

@@ -45,16 +45,11 @@ echo "=== [1/4] Syncing includes.chroot & permissions (~2s) ==="
 rsync -a "$SRC_ISO_DIR/config/" "$WORK_ISO/config/"
 find "$WORK_ISO/config" -type d -exec chmod 0755 {} +
 find "$WORK_ISO/config" -type f -exec chmod 0644 {} +
+chmod 0440 "$WORK_ISO/config/includes.chroot/etc/sudoers.d/"* 2>/dev/null || true
 find "$WORK_ISO/config/hooks" -type f -exec sed -i 's/\r$//' {} + -exec chmod 0755 {} +
 chmod 0755 "$WORK_ISO/config/includes.chroot/usr/bin/"cf-* "$WORK_ISO/config/includes.chroot/usr/bin/"gleam*
 chmod 0755 "$WORK_ISO/config/includes.chroot/usr/lib/systemd/system-sleep/"*.sh 2>/dev/null || true
-chmod 0755 "$WORK_ISO/config/includes.chroot/usr/libexec/cutefish-compat/"*.sh
-for bin in gleamd spotlight-hotkey-daemon.py cf-spotlight-ui gleam-wallpaper-daemon \
-           gleam-wallpaper-ui gleam-update-ui gleam-clip-ui gleam-webapps-ui \
-           gleam-welcome-ui gleam-bench-ui gleam-glass-ui; do
-    [[ -f "$WORK_ISO/config/includes.chroot/usr/libexec/cutefish-compat/$bin" ]] && \
-        chmod 0755 "$WORK_ISO/config/includes.chroot/usr/libexec/cutefish-compat/$bin"
-done
+chmod 0755 "$WORK_ISO/config/includes.chroot/usr/libexec/cutefish-compat/"* 2>/dev/null || true
 find "$WORK_ISO/config/includes.chroot/usr/lib/live/config" -type f -exec sed -i 's/\r$//' {} + -exec chmod 0755 {} + 2>/dev/null || true
 
 for f in \
@@ -73,6 +68,9 @@ for f in \
     "$WORK_ISO/config/includes.chroot/etc/systemd/journald.conf.d/"* \
     "$WORK_ISO/config/includes.chroot/etc/environment.d/"* \
     "$WORK_ISO/config/includes.chroot/etc/chromium.d/"* \
+    "$WORK_ISO/config/includes.chroot/etc/modprobe.d/"* \
+    "$WORK_ISO/config/includes.chroot/etc/default/grub.d/"* \
+    "$WORK_ISO/config/includes.chroot/etc/sudoers.d/"* \
     "$WORK_ISO/config/includes.chroot/etc/xdg/mimeapps.list" \
     "$WORK_ISO/config/includes.chroot/etc/xdg/autostart/"* \
     "$WORK_ISO/config/includes.chroot/usr/share/applications/"*; do
@@ -87,17 +85,9 @@ chmod 0755 "$LIVE_CHROOT/etc" "$LIVE_CHROOT/usr" "$LIVE_CHROOT/usr/bin" "$LIVE_C
     "$LIVE_CHROOT/usr/share" "$LIVE_CHROOT/usr/share/icons" "$LIVE_CHROOT/usr/share/icons/default" \
     "$LIVE_CHROOT/usr/share/gleam" "$LIVE_CHROOT/usr/share/gleam/thumbs" \
     "$LIVE_CHROOT/usr/share/backgrounds/cutefishos" 2>/dev/null || true
+chmod 0440 "$LIVE_CHROOT/etc/sudoers.d/10-gleam-pwfeedback" 2>/dev/null || true
 chmod 0755 "$LIVE_CHROOT/usr/bin/"cf-* "$LIVE_CHROOT/usr/bin/"gleam* \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/"*.sh \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleamd" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/cf-spotlight-ui" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleam-wallpaper-daemon" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleam-wallpaper-ui" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleam-update-ui" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleam-clip-ui" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleam-webapps-ui" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleam-welcome-ui" \
-    "$LIVE_CHROOT/usr/libexec/cutefish-compat/gleam-bench-ui" \
+    "$LIVE_CHROOT/usr/libexec/cutefish-compat/"* \
     "$LIVE_CHROOT/usr/lib/live/config/0086-cutefish-dm" 2>/dev/null || true
 
 cleanup() {
@@ -135,27 +125,97 @@ if [[ "$RUN_APT" == "1" ]]; then
 fi
 
 # Fast lightweight cache/icon/service refresh without slow initramfs rebuild unless --initramfs passed
-chroot "$LIVE_CHROOT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin bash -euo pipefail -c '
+GVER=$(tr -d ' \r\n' < "$LIVE_CHROOT/etc/gleam/version" 2>/dev/null || echo "1.2.2")
+chroot "$LIVE_CHROOT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GVER="$GVER" bash -euo pipefail -c '
     if [ -f /usr/share/icons/Cutefish/index.theme ]; then
         sed -i "s/^Inherits=.*/Inherits=hicolor,Papirus,Adwaita/" /usr/share/icons/Cutefish/index.theme
     fi
+    if [ -f /usr/share/icons/Papirus/index.theme ]; then
+        sed -i "s/^Inherits=.*/Inherits=Cutefish,breeze,hicolor,Adwaita/" /usr/share/icons/Papirus/index.theme
+    fi
+    if [ -f /usr/share/plymouth/themes/cutefish-text/cutefish-text.plymouth ]; then
+        sed -i "s/^title=.*/title=GleamOS/" /usr/share/plymouth/themes/cutefish-text/cutefish-text.plymouth
+        sed -i "s/^Description=.*/Description=GleamOS/" /usr/share/plymouth/themes/cutefish-text/cutefish-text.plymouth
+    fi
+    if [ -f /usr/share/plymouth/themes/cutefish-logo/logo.png ] && [ -d /usr/share/grub/themes/cutefish ]; then
+        cp -f /usr/share/plymouth/themes/cutefish-logo/logo.png /usr/share/grub/themes/cutefish/logo.png
+    fi
+    if [ -f /usr/lib/os-release ]; then
+        sed -i "s/^PRETTY_NAME=.*/PRETTY_NAME=\"GleamOS ${GVER}\"/" /usr/lib/os-release
+        sed -i "s/^VERSION_ID=.*/VERSION_ID=\"${GVER}\"/" /usr/lib/os-release
+        sed -i "s/^VERSION=.*/VERSION=\"${GVER}\"/" /usr/lib/os-release
+    fi
+    chmod 0440 /etc/sudoers.d/10-gleam-pwfeedback 2>/dev/null || true
     # Trim unused Papirus variants (keep full Papirus intact) — removes ~90,000 tiny files for 4x faster ISO builds!
     rm -rf /usr/share/icons/Papirus-Dark /usr/share/icons/Papirus-Light /usr/share/icons/ePapirus /usr/share/icons/ePapirus-Dark
     rm -f /usr/share/backgrounds/cutefishos/default.jpg /etc/udev/rules.d/90-cutefish-spotlight-input.rules
     gtk-update-icon-cache -f -q /usr/share/icons/Cutefish 2>/dev/null || true
+    gtk-update-icon-cache -f -q /usr/share/icons/Papirus 2>/dev/null || true
     gtk-update-icon-cache -f -q /usr/share/icons/hicolor 2>/dev/null || true
     update-mime-database /usr/share/mime 2>/dev/null || true
     update-desktop-database /usr/share/applications 2>/dev/null || true
 '
 
-# Ensure Live USB bootloaders also pass S3 Deep + AMD/Dell Modern Standby (S0i3) sleep params
-for bcfg in "$BINARY_DIR/isolinux/live.cfg" "$BINARY_DIR/boot/grub/grub.cfg"; do
-    if [[ -f "$bcfg" ]]; then
-        for kparam in mem_sleep_default=deep acpi.ec_no_wakeup=1 pcie_aspm.policy=powersupersave rtc_cmos.use_acpi_alarm=1; do
-            grep -q "$kparam" "$bcfg" || sed -i "s/boot=live/boot=live ${kparam}/g" "$bcfg"
-        done
-    fi
-done
+# Brand GRUB & ISOLINUX menus cleanly with Safe Graphics Mode (no aggressive global ASPM!)
+if [[ -f "$LIVE_CHROOT/usr/share/plymouth/themes/cutefish-logo/logo.png" ]] && [[ -d "$BINARY_DIR/boot/grub/themes/cutefish" ]]; then
+    cp -f "$LIVE_CHROOT/usr/share/plymouth/themes/cutefish-logo/logo.png" "$BINARY_DIR/boot/grub/themes/cutefish/logo.png"
+fi
+
+cat > "$BINARY_DIR/boot/grub/grub.cfg" <<EOF
+source /boot/grub/config.cfg
+
+menuentry "Start GleamOS ${GVER} (64-bit Intel & AMD)" --hotkey=g {
+	linux	/live/vmlinuz boot=live mem_sleep_default=deep components quiet loglevel=3 splash plymouth.force-scale=1 username=gleam hostname=gleam findiso=\${iso_path}
+	initrd	/live/initrd.img
+}
+menuentry "GleamOS ${GVER} — Safe Graphics Mode (Old PCs & Legacy NVIDIA)" --hotkey=s {
+	linux	/live/vmlinuz boot=live components nomodeset intel_idle.max_cstate=1 nosplash username=gleam hostname=gleam findiso=\${iso_path}
+	initrd	/live/initrd.img
+}
+menuentry "GleamOS ${GVER} — Fail-Safe Mode (Max Hardware Compatibility)" --hotkey=f {
+	linux	/live/vmlinuz boot=live components nomodeset noapic noapm nodma nomce nosplash username=gleam hostname=gleam findiso=\${iso_path}
+	initrd	/live/initrd.img
+}
+
+submenu 'Utilities...' --hotkey=u {
+	source /boot/grub/theme.cfg
+	if [ "\${grub_platform}" = "efi" ]; then
+		menuentry "UEFI Firmware Settings" --hotkey=f {
+			fwsetup
+		}
+	fi
+	menuentry "Verify integrity of the boot medium" --hotkey=v {
+		linux	/live/vmlinuz boot=live components loglevel=3 username=gleam hostname=gleam findiso=\${iso_path} verify-checksums
+		initrd	/live/initrd.img
+	}
+}
+EOF
+
+if [[ -f "$BINARY_DIR/boot/grub/config.cfg" ]]; then
+    sed -i 's/^set timeout=.*/set timeout=4/' "$BINARY_DIR/boot/grub/config.cfg"
+    sed -i 's/^set timeout_style=.*/set timeout_style=menu/' "$BINARY_DIR/boot/grub/config.cfg"
+fi
+
+cat > "$BINARY_DIR/isolinux/live.cfg" <<EOF
+label live-amd64
+	menu label ^Start GleamOS ${GVER} (64-bit Intel & AMD)
+	menu default
+	linux /live/vmlinuz
+	initrd /live/initrd.img
+	append boot=live mem_sleep_default=deep components quiet loglevel=3 splash plymouth.force-scale=1 username=gleam hostname=gleam
+
+label live-amd64-safe
+	menu label GleamOS ${GVER} — ^Safe Graphics (Old PCs & Legacy NVIDIA)
+	linux /live/vmlinuz
+	initrd /live/initrd.img
+	append boot=live components nomodeset intel_idle.max_cstate=1 nosplash username=gleam hostname=gleam
+
+label live-amd64-failsafe
+	menu label GleamOS ${GVER} — ^Fail-Safe Mode (Max Compatibility)
+	linux /live/vmlinuz
+	initrd /live/initrd.img
+	append boot=live components nomodeset noapic noapm nodma nomce nosplash username=gleam hostname=gleam
+EOF
 
 if [[ "$RUN_INITRAMFS" == "1" ]]; then
     mount --bind /proc "$LIVE_CHROOT/proc"
@@ -164,16 +224,29 @@ if [[ "$RUN_INITRAMFS" == "1" ]]; then
     chroot "$LIVE_CHROOT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin update-initramfs -u
     umount -lf "$LIVE_CHROOT/dev" "$LIVE_CHROOT/sys" "$LIVE_CHROOT/proc" 2>/dev/null || true
     LATEST_INITRD=$(ls -1t "$LIVE_CHROOT"/boot/initrd.img-* | head -n 1)
+    LATEST_VMLINUZ=$(ls -1t "$LIVE_CHROOT"/boot/vmlinuz-* | head -n 1)
+    rm -f "$BINARY_DIR"/live/initrd.img* "$BINARY_DIR"/live/vmlinuz*
     cp -f "$LATEST_INITRD" "$BINARY_DIR/live/initrd.img"
-    cp -f "$LATEST_INITRD" "$BINARY_DIR/live/$(basename "$LATEST_INITRD")"
+    cp -f "$LATEST_VMLINUZ" "$BINARY_DIR/live/vmlinuz"
 fi
 
-echo "=== [3/4] Compressing filesystem.squashfs with zstd level 15 (-b 1M, stays <2.0 GiB for GitHub Releases!) ==="
+echo "=== [3/4] Compressing filesystem.squashfs with zstd level 16 (-b 1M, stays <2.0 GiB for GitHub Releases!) ==="
 rm -f "$BINARY_DIR/live/filesystem.squashfs"
 mksquashfs "$LIVE_CHROOT" "$BINARY_DIR/live/filesystem.squashfs" \
-    -comp zstd -Xcompression-level 17 -b 1M \
+    -comp zstd -Xcompression-level 16 -b 1M \
     -noappend -processors "$(nproc)" \
-    -e boot/initrd.img-*.bak var/cache/apt/archives/*.deb var/lib/apt/lists/* tmp/*
+    -wildcards \
+    -e "boot/initrd.img-*.bak" \
+       "var/cache/apt/archives/*.deb" \
+       "var/lib/apt/lists/*" \
+       "var/cache/swcatalog/*" \
+       "tmp/*" \
+       "usr/share/doc/*" \
+       "usr/share/man/*" \
+       "usr/share/info/*" \
+       "lib/firmware/netronome" \
+       "lib/firmware/liquidio" \
+       "lib/firmware/mrvl/prestera"
 
 # Refresh sha256sum.txt inside ISO tree
 (cd "$BINARY_DIR" && find . -type f ! -name sha256sum.txt ! -name boot.cat -print0 | xargs -0 sha256sum > sha256sum.txt)
@@ -181,10 +254,11 @@ mksquashfs "$LIVE_CHROOT" "$BINARY_DIR/live/filesystem.squashfs" \
 echo "=== [4/4] Packing hybrid BIOS+UEFI ISO with xorriso (~12s) ==="
 mkdir -p "$OUT_DIR"
 rm -f "$WORK_ISO/$ISO_NAME.iso" "$OUT_DIR/$ISO_NAME.iso"
+VOL_ID=$(printf 'GLEAMOS_%s' "$GVER" | tr '.-' '_' | tr '[:lower:]' '[:upper:]')
 xorriso -as mkisofs \
     -r -J -joliet-long -l \
-    -V "GleamOS 1.1" \
-    -A "GleamOS 1.1" \
+    -V "$VOL_ID" \
+    -A "GleamOS ${GVER}" \
     -p "GleamOS" \
     -isohybrid-mbr "$ISOHDPFX" \
     -partition_cyl_align off \

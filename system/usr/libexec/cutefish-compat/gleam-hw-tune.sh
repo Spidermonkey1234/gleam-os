@@ -87,12 +87,12 @@ for dev in /sys/bus/pci/devices/*; do
             did=$(cat "$dev/device" 2>/dev/null || true)
             if [ "$ven" = "0x8086" ]; then
                 case "$did" in
-                    0x0042|0x0046|0x2a*|0x2e*|0x29*|0x010*|0x011*|0x012*) LEGACY_GPU=1 ;;
+                    0x0042|0x0046|0x2a*|0x2e*|0x29*|0x010*|0x011*|0x012*|0x0f31|0x22b0|0x22b1) LEGACY_GPU=1 ;;
                 esac
             fi
             if [ "$ven" = "0x10de" ]; then
                 case "$did" in
-                    0x0a*|0x06*|0x04*|0x08*|0x0c*) LEGACY_GPU=1 ;;
+                    0x0a*|0x06*|0x04*|0x08*|0x0c*|0x0e*|0x10*|0x12*) LEGACY_GPU=1 ;;
                 esac
             fi
             # VirtualBox VMSVGA / VBoxVGA / Bochs / QXL virtual GPUs benefit hugely from VM Fast Mode
@@ -105,7 +105,7 @@ done
 
 if [ "$LEGACY_GPU" = "0" ] && command -v lspci >/dev/null 2>&1; then
     GPU_LINE=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' || true)
-    if echo "$GPU_LINE" | grep -qiE 'Core Processor Integrated|Ironlake|Arrandale|GMA|GT218|GT216|GT215|NVS 3100M|NVS 2100M|GeForce 8|GeForce 9|GeForce 210|GeForce 310|Mobility Radeon HD [234]'; then
+    if echo "$GPU_LINE" | grep -qiE 'Core Processor Integrated|Ironlake|Arrandale|Bay Trail|ValleyView|Braswell|GMA|GT218|GT216|GT215|G96|GT 9500|GeForce 9500|NVS 3100M|NVS 2100M|GeForce 8|GeForce 9|GeForce 210|GeForce 310|GeForce GT [2456]00|Mobility Radeon HD [23456]|Mullins|Kabini'; then
         LEGACY_GPU=1
     fi
 fi

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# GleamOS 1.2.2 — Native Wayland + XWayland Touch On-Screen Keyboard Toggle
+set -u
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    for sock in "$XDG_RUNTIME_DIR"/cutefish-[0-9]* "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+        base="$(basename "$sock")"
+        if [[ -S "$sock" && "$base" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
+            export WAYLAND_DISPLAY="$base"
+            break
+        fi
+    done
+fi
+if pgrep -u "$UID" -x wvkbd-mobintl >/dev/null 2>&1; then
+    pkill -u "$UID" -x wvkbd-mobintl 2>/dev/null || true
+    exit 0
+fi
+if pgrep -u "$UID" -x onboard >/dev/null 2>&1; then
+    pkill -u "$UID" -x onboard 2>/dev/null || true
+    exit 0
+fi
+if command -v wvkbd-mobintl >/dev/null 2>&1; then
+    exec wvkbd-mobintl -L 260 --bg 181e2c --fg 263046 --fg-sp 1d2638 --text ffffff --text-sp 7dd3fc
+elif command -v onboard >/dev/null 2>&1; then
+    exec onboard
+fi

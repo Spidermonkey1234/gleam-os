@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# GleamOS 1.2.2 — Native Linux App Handler (.AppImage, .flatpakref, appstream://, .deb, .rpm, .jar, .sh)
+
 # shellcheck source=/usr/libexec/cutefish-compat/common.sh
 source /usr/libexec/cutefish-compat/common.sh
 
@@ -68,6 +70,9 @@ fi
 
 TARGET="$1"
 shift
+if [[ "$TARGET" == file://* ]]; then
+    TARGET=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(urllib.parse.urlparse(sys.argv[1]).path))' "$TARGET" 2>/dev/null || echo "${TARGET#file://}")
+fi
 LOWER="${TARGET,,}"
 
 case "$LOWER" in
@@ -75,13 +80,14 @@ case "$LOWER" in
         chmod +x "$TARGET" 2>/dev/null || true
         pin_appimage "$TARGET" || true
         if [[ -e /dev/fuse ]]; then
-            exec "$TARGET" "$@"
+            "$TARGET" "$@" || exec "$TARGET" --appimage-extract-and-run "$@"
         else
             exec "$TARGET" --appimage-extract-and-run "$@"
         fi
         ;;
-    appstream://*)
+    appstream:*)
         APP_ID="${TARGET#appstream://}"
+        APP_ID="${APP_ID#appstream:}"
         APP_ID="${APP_ID#/}"
         APP_ID="${APP_ID%/}"
         flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
@@ -109,10 +115,11 @@ case "$LOWER" in
         cf_run_in_terminal "Install Debian Package: $(basename "$TARGET")" bash -c '
             set -euo pipefail
             echo "Installing $(basename "$1")..."
+            echo "Note: Your login password will display as **** when typing."
             sudo apt-get update -qq || true
             sudo apt-get install -y "$1"
             echo ""
-            echo "Installed successfully! You can now launch it from Spotlight (Alt+Space) or Launchpad."
+            echo "Installed successfully! You can now launch it from Spotlight (Win key) or Launchpad."
         ' _ "$(realpath "$TARGET")"
         ;;
     *.rpm)

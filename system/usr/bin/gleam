@@ -30,7 +30,9 @@ Usage:
   gleam key <show|set|reset> [Combo]    Customize global Spotlight hotkey
   gleam boot                            Open Dual-Boot Order & Windows Sandbox UI
   gleam sandbox [status|enable|disable] Toggle Windows (.exe) App Folder Sandbox
-  gleam gpu [status|install]            Check GPU drivers & 1-click NVIDIA driver setup
+  gleam gpu [status|install]            Check GPU drivers & smart NVIDIA driver setup
+  gleam vm-tools                        Install VirtualBox Guest Additions / VM headers
+  gleam osk                             Toggle native Wayland On-Screen Touch Keyboard
   gleam bug                             1-click Bug Reporter (copies diagnostics + opens GitHub Issue)
   gleam boot-win                        One-shot reboot into Windows (returns to GleamOS next boot)
 EOF
@@ -78,6 +80,10 @@ case "${1:-}" in
         shift; exec /usr/bin/gleam-wine-sandbox "$@" ;;
     gpu|drivers|nvidia)
         shift; exec /usr/bin/gleam-gpu "$@" ;;
+    vm-tools|vbox|virtualbox)
+        shift; exec /usr/bin/gleam-vm-tools "$@" ;;
+    osk|keyboard)
+        shift; exec /usr/bin/gleam-osk "$@" ;;
     bug|report)
         shift; exec /usr/bin/gleam-bug-report "$@" ;;
     boot-win|windows)

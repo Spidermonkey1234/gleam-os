@@ -25,6 +25,7 @@ trap 'rm -rf "$STAGE"' EXIT
 rsync -a "$SRC/etc" "$SRC/usr" "$STAGE/"
 find "$STAGE" -type d -exec chmod 0755 {} +
 find "$STAGE" -type f -exec chmod 0644 {} +
+chmod 0440 "$STAGE/etc/sudoers.d/"* 2>/dev/null || true
 chmod 0755 "$STAGE/usr/bin/"* "$STAGE/usr/libexec/cutefish-compat/"* "$STAGE/usr/lib/systemd/system-sleep/"* 2>/dev/null || true
 find "$STAGE/etc" "$STAGE/usr/bin" "$STAGE/usr/lib/systemd" "$STAGE/usr/share/applications" -type f -exec sed -i 's/\r$//' {} + 2>/dev/null || true
 find "$STAGE/usr/libexec/cutefish-compat" -type f -name '*.sh' -exec sed -i 's/\r$//' {} + 2>/dev/null || true
@@ -49,7 +50,9 @@ manifest = {
         "firmware-linux-free", "firmware-misc-nonfree", "firmware-iwlwifi",
         "firmware-realtek", "firmware-atheros", "firmware-amd-graphics",
         "intel-microcode", "amd64-microcode",
-        "wine", "cabextract", "dxvk", "flatpak", "libfuse2t64", "fuse3",
+        "wine", "cabextract", "dxvk", "winetricks", "winbind", "flatpak", "libfuse2t64", "fuse3",
+        "ntfs-3g", "exfatprogs", "alsa-ucm-conf", "firmware-sof-signed", "wvkbd", "xclip",
+        "spice-vdagent", "qemu-guest-agent", "open-vm-tools", "mdadm",
         "cups", "avahi-daemon", "ipp-usb",
         "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad",
         "gstreamer1.0-plugins-ugly", "gstreamer1.0-libav",

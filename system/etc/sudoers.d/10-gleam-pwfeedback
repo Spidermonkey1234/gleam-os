@@ -1,0 +1,3 @@
+# GleamOS 1.2.1 — Show **** asterisks when typing sudo passwords in Terminal
+# Prevents new Linux users from thinking their keyboard is dead during password prompts.
+Defaults pwfeedback

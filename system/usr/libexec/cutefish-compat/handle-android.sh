@@ -1,23 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# GleamOS 1.2.0 — Native Wayland Android App Handler (Waydroid)
+# GleamOS 1.2.2 — Rock-Solid Native Wayland Android App Handler (Waydroid)
 # Fixes:
-#   - 100% GleamOS branding (zero leftover "Cutefish" messages)
-#   - Auto-refreshes desktop launcher & Spotlight immediately after APK install
-#   - Detects newly installed Android package & launches it right away so APKs never "vanish"
+#   - Auto-configures SwiftShader fallback on NVIDIA GPUs (fixes Waydroid crash on NVIDIA!)
+#   - Fixes infinite Waydroid reopen loop (Issue #13): avoids fighting multi-window respawn loops
+#     and adds clean session/container lifecycle stop via `gleam stop android`
+#   - Adds 1-click Google Play Store (`--gapps`) setup option
+#   - Full file:// URI decoding + immediate Spotlight/Launcher indexing + auto-launch
 
 # shellcheck source=/usr/libexec/cutefish-compat/common.sh
 source /usr/libexec/cutefish-compat/common.sh
 
 WAYDROID_CFG="/var/lib/waydroid/waydroid.cfg"
 
+configure_nvidia_waydroid_if_needed() {
+    if lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
+        if [[ -f "$WAYDROID_CFG" ]] && ! grep -q "ro.hardware.egl=swiftshader" "$WAYDROID_CFG"; then
+            echo "NVIDIA GPU detected — configuring Waydroid software EGL (SwiftShader) so Android renders cleanly..."
+            sudo sed -i '/^ro\.hardware\.gralloc=/d; /^ro\.hardware\.egl=/d' "$WAYDROID_CFG" 2>/dev/null || true
+            if grep -q '^\[properties\]' "$WAYDROID_CFG"; then
+                sudo sed -i '/^\[properties\]/a ro.hardware.gralloc=default\nro.hardware.egl=swiftshader' "$WAYDROID_CFG" 2>/dev/null || true
+            else
+                printf '\n[properties]\nro.hardware.gralloc=default\nro.hardware.egl=swiftshader\n' | sudo tee -a "$WAYDROID_CFG" >/dev/null
+            fi
+            sudo waydroid upgrade -o >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 setup_android() {
     local image_type="${1:-VANILLA}"
-    cf_run_in_terminal "Setup Android App Layer (Waydroid)" bash -c "
+    cf_run_in_terminal "Setup Android App Layer (Waydroid — ${image_type})" bash -c "
         set -euo pipefail
-        echo 'Setting up Waydroid for native Wayland Android apps on GleamOS...'
+        echo 'Setting up Waydroid (${image_type}) for native Wayland Android apps on GleamOS...'
         echo 'Idle RAM impact when unused: 0 MB (container stays disabled at boot).'
+        echo 'Note: Your login password will display as **** when typing.'
         echo ''
         if ! command -v waydroid >/dev/null 2>&1; then
             sudo apt-get update
@@ -29,18 +47,32 @@ setup_android() {
         sudo systemctl disable waydroid-container.service 2>/dev/null || true
         sudo modprobe binder_linux devices='binder,hwbinder,vndbinder' 2>/dev/null || true
 
-        if [[ ! -f '$WAYDROID_CFG' ]]; then
+        if [[ ! -f '$WAYDROID_CFG' ]] || [[ '$image_type' == 'GAPPS' ]]; then
             echo 'Downloading Android system image ($image_type)...'
-            sudo waydroid init -s '$image_type'
+            sudo waydroid init -s '$image_type' -f
+        fi
+
+        if lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
+            echo 'NVIDIA GPU detected — applying SwiftShader compatibility patch...'
+            sudo sed -i '/^ro\.hardware\.gralloc=/d; /^ro\.hardware\.egl=/d' '$WAYDROID_CFG' 2>/dev/null || true
+            if grep -q '^\[properties\]' '$WAYDROID_CFG'; then
+                sudo sed -i '/^\[properties\]/a ro.hardware.gralloc=default\nro.hardware.egl=swiftshader' '$WAYDROID_CFG' 2>/dev/null || true
+            else
+                printf '\n[properties]\nro.hardware.gralloc=default\nro.hardware.egl=swiftshader\n' | sudo tee -a '$WAYDROID_CFG' >/dev/null
+            fi
+            sudo waydroid upgrade -o >/dev/null 2>&1 || true
         fi
 
         sudo systemctl start waydroid-container.service
-        waydroid prop set persist.waydroid.multi_windows true 2>/dev/null || true
+        # Keep multi_windows off by default to prevent window respawn loops on Wayland;
+        # users can toggle multi-window anytime via: waydroid prop set persist.waydroid.multi_windows true
+        waydroid prop set persist.waydroid.multi_windows false 2>/dev/null || true
         sudo systemctl stop waydroid-container.service
 
         echo ''
-        echo 'Android layer is ready! Double-click .apk, .xapk, or .apkm files to install & launch.'
-        echo 'Tip: For ARM-only Android games on x86_64, you can add libndk via waydroid_script.'
+        echo 'Android layer ($image_type) is ready!'
+        echo '  - Double-click any .apk, .xapk, or .apkm file to install & launch.'
+        echo '  - To completely exit Android and reclaim 100% RAM: run  gleam stop android  or click \"Stop Android Runtime\".'
     "
 }
 
@@ -52,20 +84,22 @@ ensure_android_ready() {
 }
 
 start_waydroid_session() {
+    configure_nvidia_waydroid_if_needed || true
     if ! systemctl is-active --quiet waydroid-container.service 2>/dev/null; then
         cf_notify "Android Layer" "Starting Android runtime on demand..."
         pkexec systemctl start waydroid-container.service
     fi
-    if ! pgrep -u "$UID" -f 'waydroid session' >/dev/null 2>&1; then
-        nohup waydroid session start >/dev/null 2>&1 &
-        for _ in $(seq 1 25); do
+    if ! waydroid status 2>/dev/null | grep -qi "RUNNING"; then
+        if ! pgrep -u "$UID" -f 'waydroid session start' >/dev/null 2>&1; then
+            nohup waydroid session start >/tmp/gleam-waydroid-${UID}.log 2>&1 </dev/null &
+        fi
+        for _ in $(seq 1 30); do
             if waydroid status 2>/dev/null | grep -qi "RUNNING"; then
                 break
             fi
             sleep 1
         done
     fi
-    waydroid prop set persist.waydroid.multi_windows true 2>/dev/null || true
 }
 
 snapshot_packages() {
@@ -78,14 +112,12 @@ finish_and_launch_new_app() {
     local after_file
     after_file=$(mktemp)
 
-    # Wait briefly for Waydroid to finish writing .desktop launcher entries
     sleep 2
     snapshot_packages > "$after_file"
     local new_pkg
     new_pkg=$(comm -13 "$before_file" "$after_file" | head -n 1 || true)
     rm -f "$before_file" "$after_file"
 
-    # Refresh GleamOS Launchpad & Spotlight immediately so the new app is searchable right away
     update-desktop-database "$CF_APP_DIR" 2>/dev/null || true
 
     if [[ -n "$new_pkg" ]]; then
@@ -96,8 +128,8 @@ finish_and_launch_new_app() {
             parsed=$(awk -F= '/^Name=/{print $2; exit}' "$dfile" 2>/dev/null || true)
             [[ -n "$parsed" ]] && app_name="$parsed"
         fi
-        cf_notify "Android App Installed" "${app_name} is ready — launching now! You can also find it anytime via Win key (Spotlight) or Launchpad."
-        nohup waydroid app launch "$new_pkg" >/dev/null 2>&1 &
+        cf_notify "Android App Installed" "${app_name} is ready — launching now! Use 'Stop Android Runtime' when done to reclaim 100% RAM."
+        nohup waydroid app launch "$new_pkg" >/dev/null 2>&1 </dev/null &
     else
         cf_notify "Android App Installed" "${label} is installed! Press the Windows key (Spotlight) or open Launchpad to launch it."
     fi
@@ -114,7 +146,15 @@ if [[ "${1:-}" == "--setup" ]]; then
 fi
 
 TARGET="$1"
+if [[ "$TARGET" == file://* ]]; then
+    TARGET=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(urllib.parse.urlparse(sys.argv[1]).path))' "$TARGET" 2>/dev/null || echo "${TARGET#file://}")
+fi
 LOWER="${TARGET,,}"
+
+if [[ ! -f "$TARGET" ]]; then
+    cf_notify "Android Install Failed" "File not found: $(basename "$TARGET")"
+    exit 1
+fi
 
 ensure_android_ready
 start_waydroid_session
@@ -130,7 +170,7 @@ case "$LOWER" in
             finish_and_launch_new_app "$BEFORE_PKGS" "$(basename "$TARGET" .apk)"
         else
             rm -f "$BEFORE_PKGS"
-            cf_notify "Android Install Failed" "Could not install $(basename "$TARGET")."
+            cf_notify "Android Install Failed" "Could not install $(basename "$TARGET"). Note: ARM-only APKs need libndk translation."
             exit 1
         fi
         ;;

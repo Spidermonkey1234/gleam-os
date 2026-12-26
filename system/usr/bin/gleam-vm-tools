@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# gleam-vm-tools — GleamOS 1.2.2 VirtualBox Guest Additions & VM Integration Helper
+echo "=== GleamOS 1.2.2 Virtual Machine & Guest Additions Helper ==="
+VIRT=$(systemd-detect-virt --vm 2>/dev/null || echo "none")
+echo "Detected Virtualization: ${VIRT}"
+echo ""
+echo "Preinstalled VM guest agents:"
+command -v spice-vdagent >/dev/null 2>&1 && echo "  [OK] QEMU/KVM SPICE Agent (clipboard + auto-resize)" || true
+command -v qemu-ga >/dev/null 2>&1 && echo "  [OK] QEMU Guest Agent" || true
+command -v vmtoolsd >/dev/null 2>&1 && echo "  [OK] VMware Open-VM-Tools" || true
+echo ""
+
+echo "Installing kernel headers + DKMS build tools (required for VirtualBox Guest Additions)..."
+echo "Note: Your login password will display as **** when typing."
+sudo apt-get update
+sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends \
+    linux-headers-amd64 build-essential dkms bzip2 perl
+
+VBOX_RUN=$(find /media /mnt /run/media -maxdepth 3 -name "VBoxLinuxAdditions.run" 2>/dev/null | head -n 1 || true)
+if [[ -n "$VBOX_RUN" ]]; then
+    echo ""
+    echo "Found VirtualBox Guest Additions ISO at: $VBOX_RUN"
+    echo "Running official VirtualBox Guest Additions installer..."
+    sudo sh "$VBOX_RUN" || true
+    echo ""
+    echo "Done! Reboot your VirtualBox VM to activate seamless resize, clipboard, and 3D acceleration."
+else
+    echo ""
+    echo "Build prerequisites are now installed!"
+    echo "Next step in VirtualBox:"
+    echo "  1. In VirtualBox top menu click: Devices -> Insert Guest Additions CD Image..."
+    echo "  2. Re-run:  gleam vm-tools   (it will auto-detect and install the CD cleanly!)"
+fi
