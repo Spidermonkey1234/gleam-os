@@ -1,21 +1,24 @@
 /*
- * gleam-boot-ui.c — GleamOS 1.2.0 Boot Order Manager & Windows App Sandbox
- * Pure-C GTK3 Liquid Glass utility (~24 KB binary, 0 MB idle RAM):
+ * gleam-boot-ui.c — GleamOS 1.2.3 Boot Order Manager & Windows App Sandbox
+ * Pure-C GTK3 utility (0 MB idle RAM):
  *   - Choose default boot OS (GleamOS vs Windows) & GRUB menu timeout
- *   - 1-Click "Reboot into Windows Once" (for dual-boot / kernel anti-cheat games)
- *   - Toggle Windows (.exe) App Folder Sandbox (restricts Wine apps to user folders)
+ *   - 1-Click "Reboot into Windows Once" via async GSubprocess + real error feedback
+ *   - Toggle Windows (.exe) App Folder Sandbox (fail-closed direct config read)
  */
 
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <gio/gio.h>
 #include <gtk/gtk.h>
 
-#define MAX_ENTRIES 16
+#define MAX_ENTRIES 24
 
 typedef struct {
     GtkWidget *window;
@@ -23,31 +26,79 @@ typedef struct {
     GtkWidget *timeout_combo;
     GtkWidget *status_lbl;
     GtkWidget *win_btn;
+    GtkWidget *save_btn;
     GtkWidget *sandbox_switch;
     GtkWidget *sandbox_status;
     char entries[MAX_ENTRIES][256];
     int entry_count;
     bool has_windows;
+    bool busy;
 } BootUI;
 
 static bool detect_dark_mode(void) {
-    FILE *p = popen("gdbus call --session --dest org.cutefish.Services "
-                    "--object-path /org/cutefish/Services/Appearance "
-                    "--method org.freedesktop.DBus.Properties.Get "
-                    "org.cutefish.Services.Appearance isDarkMode 2>/dev/null", "r");
-    if (!p) return false;
-    char buf[128] = {0};
-    if (fgets(buf, sizeof(buf), p)) {
-        pclose(p);
-        return strstr(buf, "true") != NULL;
+    GError *err = NULL;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
+    if (!bus) {
+        if (err) g_error_free(err);
+        return false;
     }
-    pclose(p);
-    return false;
+    GVariant *res = g_dbus_connection_call_sync(
+        bus,
+        "org.cutefish.Services",
+        "/org/cutefish/Services/Appearance",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", "org.cutefish.Services.Appearance", "isDarkMode"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        600,
+        NULL,
+        &err);
+    bool dark = false;
+    if (res) {
+        GVariant *val = NULL;
+        g_variant_get(res, "(v)", &val);
+        if (val) {
+            if (g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN))
+                dark = g_variant_get_boolean(val);
+            g_variant_unref(val);
+        }
+        g_variant_unref(res);
+    }
+    if (err) g_error_free(err);
+    g_object_unref(bus);
+    return dark;
 }
 
 static bool str_contains_ci(const char *hay, const char *needle) {
     if (!hay || !needle) return false;
     return strcasestr(hay, needle) != NULL;
+}
+
+static bool check_uefi_windows(void) {
+    const char *candidates[] = { "/usr/sbin/efibootmgr", "/sbin/efibootmgr", "/usr/bin/efibootmgr", NULL };
+    const char *bin = NULL;
+    for (int i = 0; candidates[i]; i++) {
+        if (access(candidates[i], X_OK) == 0) {
+            bin = candidates[i];
+            break;
+        }
+    }
+    if (!bin) return false;
+
+    const gchar *argv[] = { bin, NULL };
+    gchar *out = NULL;
+    gint status = 0;
+    bool found = false;
+    if (g_spawn_sync(NULL, (gchar **)argv, NULL,
+                     G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+                     &out, NULL, &status, NULL)) {
+        if (out && str_contains_ci(out, "Windows Boot Manager")) {
+            found = true;
+        }
+        g_free(out);
+    }
+    return found;
 }
 
 static void load_boot_entries(BootUI *ui) {
@@ -56,35 +107,32 @@ static void load_boot_entries(BootUI *ui) {
 
     FILE *f = fopen("/boot/grub/grub.cfg", "r");
     if (f) {
-        char line[512];
+        char line[1024];
         while (fgets(line, sizeof(line), f) && ui->entry_count < MAX_ENTRIES) {
-            if (strncmp(line, "menuentry '", 11) == 0 || strncmp(line, "menuentry \"", 11) == 0) {
-                char q = line[10];
-                char *start = line + 11;
-                char *end = strchr(start, q);
-                if (end && end > start) {
-                    size_t len = (size_t)(end - start);
-                    if (len >= sizeof(ui->entries[0])) len = sizeof(ui->entries[0]) - 1;
-                    memcpy(ui->entries[ui->entry_count], start, len);
-                    ui->entries[ui->entry_count][len] = '\0';
-                    if (str_contains_ci(ui->entries[ui->entry_count], "windows")) {
-                        ui->has_windows = true;
-                    }
-                    ui->entry_count++;
-                }
+            /* Top-level menuentry only (indented entries live inside submenus) */
+            if (strncmp(line, "menuentry ", 10) != 0) continue;
+            char *p = line + 10;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '\'' && *p != '"') continue;
+            char q = *p++;
+            char *end = strchr(p, q);
+            if (!end || end == p) continue;
+
+            size_t len = (size_t)(end - p);
+            if (len >= sizeof(ui->entries[0])) len = sizeof(ui->entries[0]) - 1;
+            memcpy(ui->entries[ui->entry_count], p, len);
+            ui->entries[ui->entry_count][len] = '\0';
+
+            if (str_contains_ci(ui->entries[ui->entry_count], "windows")) {
+                ui->has_windows = true;
             }
+            ui->entry_count++;
         }
         fclose(f);
     }
 
-    /* Also check UEFI Windows Boot Manager directly */
-    if (!ui->has_windows) {
-        FILE *p = popen("efibootmgr 2>/dev/null | grep -i 'Windows Boot Manager'", "r");
-        if (p) {
-            char buf[256];
-            if (fgets(buf, sizeof(buf), p)) ui->has_windows = true;
-            pclose(p);
-        }
+    if (!ui->has_windows && check_uefi_windows()) {
+        ui->has_windows = true;
     }
 
     if (ui->entry_count == 0) {
@@ -96,66 +144,213 @@ static void load_boot_entries(BootUI *ui) {
 static void load_current_grub_cfg(char *def_out, size_t def_sz, int *timeout_out) {
     snprintf(def_out, def_sz, "0");
     *timeout_out = 3;
-    FILE *f = fopen("/etc/default/grub.d/98-gleam-boot.cfg", "r");
-    if (!f) f = fopen("/etc/default/grub", "r");
-    if (!f) return;
-    char line[512];
+
+    const char *paths[] = { "/etc/default/grub", "/etc/default/grub.d/98-gleam-boot.cfg", NULL };
+    for (int i = 0; paths[i]; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "GRUB_DEFAULT=", 13) == 0) {
+                char *v = p + 13;
+                while (*v == '"' || *v == '\'') v++;
+                size_t l = strlen(v);
+                while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r' ||
+                                 v[l - 1] == '"'  || v[l - 1] == '\'' || v[l - 1] == ' ')) {
+                    v[--l] = '\0';
+                }
+                if (*v) snprintf(def_out, def_sz, "%s", v);
+            } else if (strncmp(p, "GRUB_TIMEOUT=", 13) == 0) {
+                char *v = p + 13;
+                while (*v == '"' || *v == '\'' || *v == ' ') v++;
+                char *endp = NULL;
+                long tv = strtol(v, &endp, 10);
+                if (endp && endp != v && tv >= 0 && tv <= 30) {
+                    *timeout_out = (int)tv;
+                }
+            }
+        }
+        fclose(f);
+    }
+}
+
+/* Fail-closed direct read of ~/.config/gleam/wine-sandbox.conf */
+static bool get_sandbox_enabled(void) {
+    const char *cfg = g_get_user_config_dir();
+    if (!cfg || !*cfg) return true;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/gleam/wine-sandbox.conf", cfg);
+    FILE *f = fopen(path, "r");
+    if (!f) return true; /* default protected */
+    char line[256];
+    bool enabled = true;
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "GRUB_DEFAULT=", 13) == 0) {
-            char *v = line + 13;
-            while (*v == '"' || *v == '\'') v++;
-            size_t l = strlen(v);
-            while (l > 0 && (v[l-1] == '\n' || v[l-1] == '\r' || v[l-1] == '"' || v[l-1] == '\'')) v[--l] = '\0';
-            snprintf(def_out, def_sz, "%s", v);
-        } else if (strncmp(line, "GRUB_TIMEOUT=", 13) == 0) {
-            *timeout_out = atoi(line + 13);
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || *p == '\0') continue;
+        if (strncmp(p, "SANDBOX=", 8) == 0) {
+            p += 8;
+        } else if (strncmp(p, "WINE_SANDBOX=", 13) == 0) {
+            p += 13;
+        }
+        while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'') p++;
+        size_t l = strlen(p);
+        while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r' ||
+                         p[l - 1] == '"'  || p[l - 1] == '\'' || p[l - 1] == ' ')) {
+            p[--l] = '\0';
+        }
+        if (strcasecmp(p, "0") == 0 || strcasecmp(p, "false") == 0 ||
+            strcasecmp(p, "off") == 0 || strcasecmp(p, "disabled") == 0) {
+            enabled = false;
+        } else if (strcasecmp(p, "1") == 0 || strcasecmp(p, "true") == 0 ||
+                   strcasecmp(p, "on") == 0 || strcasecmp(p, "enabled") == 0) {
+            enabled = true;
         }
     }
     fclose(f);
+    return enabled;
 }
 
-static bool get_sandbox_enabled(void) {
-    FILE *p = popen("/usr/bin/gleam-wine-sandbox status 2>/dev/null", "r");
-    if (!p) return true;
-    char buf[64] = {0};
-    bool en = true;
-    if (fgets(buf, sizeof(buf), p)) {
-        if (strncmp(buf, "disabled", 8) == 0) en = false;
+static void set_busy(BootUI *ui, bool busy) {
+    ui->busy = busy;
+    gtk_widget_set_sensitive(ui->save_btn, !busy);
+    gtk_widget_set_sensitive(ui->win_btn, !busy && ui->has_windows);
+    gtk_widget_set_sensitive(ui->os_combo, !busy);
+    gtk_widget_set_sensitive(ui->timeout_combo, !busy);
+}
+
+static char *extract_last_line(const char *s) {
+    if (!s || !*s) return NULL;
+    const char *end = s + strlen(s);
+    while (end > s && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) end--;
+    if (end == s) return NULL;
+    const char *start = end;
+    while (start > s && start[-1] != '\n') start--;
+    return g_strndup(start, (gsize)(end - start));
+}
+
+static void on_save_boot_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    GSubprocess *proc = G_SUBPROCESS(src);
+    BootUI *ui = (BootUI *)user_data;
+    GError *err = NULL;
+    char *output = NULL;
+
+    g_subprocess_communicate_utf8_finish(proc, res, &output, NULL, &err);
+    set_busy(ui, false);
+
+    if (err) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Failed to run boot helper: %.180s", err->message);
+        gtk_label_set_text(GTK_LABEL(ui->status_lbl), msg);
+        g_error_free(err);
+    } else if (g_subprocess_get_successful(proc)) {
+        gtk_label_set_text(GTK_LABEL(ui->status_lbl),
+                           "Boot order saved! Takes effect on next restart.");
+    } else {
+        int code = g_subprocess_get_if_exited(proc) ? g_subprocess_get_exit_status(proc) : -1;
+        if (code == 126 || code == 127) {
+            gtk_label_set_text(GTK_LABEL(ui->status_lbl),
+                               "Authentication cancelled or permission denied.");
+        } else {
+            char *detail = extract_last_line(output);
+            if (detail && *detail) {
+                char msg[300];
+                snprintf(msg, sizeof(msg), "Boot update failed: %.220s", detail);
+                gtk_label_set_text(GTK_LABEL(ui->status_lbl), msg);
+            } else {
+                gtk_label_set_text(GTK_LABEL(ui->status_lbl),
+                                   "Boot update failed. Check /boot/grub permissions.");
+            }
+            g_free(detail);
+        }
     }
-    pclose(p);
-    return en;
+    g_free(output);
+    g_object_unref(proc);
 }
 
 static void on_save_boot(GtkButton *btn, gpointer user_data) {
     (void)btn;
     BootUI *ui = (BootUI *)user_data;
+    if (ui->busy) return;
+
     int idx = gtk_combo_box_get_active(GTK_COMBO_BOX(ui->os_combo));
     if (idx < 0 || idx >= ui->entry_count) idx = 0;
 
     const char *t_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(ui->timeout_combo));
     int timeout = t_id ? atoi(t_id) : 3;
+    if (timeout < 0) timeout = 0;
+    if (timeout > 30) timeout = 30;
 
-    char *q_entry = g_shell_quote(ui->entries[idx]);
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "pkexec /usr/libexec/cutefish-compat/gleam-boot-apply.sh %s %d >/dev/null 2>&1",
-             q_entry, timeout);
-    g_free(q_entry);
+    char to_arg[16];
+    snprintf(to_arg, sizeof(to_arg), "%d", timeout);
 
-    gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Updating GRUB boot order...");
-    while (gtk_events_pending()) gtk_main_iteration();
+    GError *err = NULL;
+    GSubprocess *proc = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
+        &err,
+        "/usr/bin/pkexec",
+        "/usr/libexec/cutefish-compat/gleam-boot-apply.sh",
+        ui->entries[idx],
+        to_arg,
+        NULL);
 
-    int rc = system(cmd);
-    if (rc == 0) {
-        gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Boot order saved! Takes effect on next restart.");
-    } else {
-        gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Cancelled or permission denied.");
+    if (!proc) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Could not start pkexec: %.180s", err ? err->message : "unknown error");
+        gtk_label_set_text(GTK_LABEL(ui->status_lbl), msg);
+        if (err) g_error_free(err);
+        return;
     }
+
+    set_busy(ui, true);
+    gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Updating GRUB boot order...");
+    g_subprocess_communicate_utf8_async(proc, NULL, NULL, on_save_boot_done, ui);
+}
+
+static void on_reboot_win_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    GSubprocess *proc = G_SUBPROCESS(src);
+    BootUI *ui = (BootUI *)user_data;
+    GError *err = NULL;
+    char *output = NULL;
+
+    g_subprocess_communicate_utf8_finish(proc, res, &output, NULL, &err);
+    set_busy(ui, false);
+
+    if (err) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Reboot helper error: %.180s", err->message);
+        gtk_label_set_text(GTK_LABEL(ui->status_lbl), msg);
+        g_error_free(err);
+    } else if (g_subprocess_get_successful(proc)) {
+        gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Rebooting into Windows now...");
+    } else {
+        int code = g_subprocess_get_if_exited(proc) ? g_subprocess_get_exit_status(proc) : -1;
+        if (code == 126 || code == 127) {
+            gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Authentication cancelled.");
+        } else {
+            char *detail = extract_last_line(output);
+            if (detail && *detail) {
+                char msg[300];
+                snprintf(msg, sizeof(msg), "Reboot to Windows failed: %.220s", detail);
+                gtk_label_set_text(GTK_LABEL(ui->status_lbl), msg);
+            } else {
+                gtk_label_set_text(GTK_LABEL(ui->status_lbl),
+                                   "Could not schedule one-time Windows boot.");
+            }
+            g_free(detail);
+        }
+    }
+    g_free(output);
+    g_object_unref(proc);
 }
 
 static void on_reboot_windows(GtkButton *btn, gpointer user_data) {
     (void)btn;
     BootUI *ui = (BootUI *)user_data;
+    if (ui->busy) return;
+
     GtkWidget *dlg = gtk_message_dialog_new(
         GTK_WINDOW(ui->window),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
@@ -167,27 +362,60 @@ static void on_reboot_windows(GtkButton *btn, gpointer user_data) {
         GTK_MESSAGE_DIALOG(dlg),
         "Your PC will boot into Windows once (great for kernel anti-cheat games) and automatically return to GleamOS on the next restart."
     );
-    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES) {
-        int r = system("pkexec /usr/bin/cf-boot-win >/dev/null 2>&1 &");
-        (void)r;
-    }
+    int resp = gtk_dialog_run(GTK_DIALOG(dlg));
     gtk_widget_destroy(dlg);
+    if (resp != GTK_RESPONSE_YES) return;
+
+    GError *err = NULL;
+    GSubprocess *proc = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
+        &err,
+        "/usr/bin/pkexec",
+        "/usr/bin/cf-boot-win",
+        NULL);
+    if (!proc) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Could not launch pkexec: %.180s", err ? err->message : "unknown");
+        gtk_label_set_text(GTK_LABEL(ui->status_lbl), msg);
+        if (err) g_error_free(err);
+        return;
+    }
+
+    set_busy(ui, true);
+    gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Scheduling one-time Windows reboot...");
+    g_subprocess_communicate_utf8_async(proc, NULL, NULL, on_reboot_win_done, ui);
 }
 
 static gboolean on_sandbox_toggled(GtkSwitch *sw, gboolean state, gpointer user_data) {
-    (void)sw;
     BootUI *ui = (BootUI *)user_data;
-    int r = system(state ? "/usr/bin/gleam-wine-sandbox enable >/dev/null 2>&1"
-                         : "/usr/bin/gleam-wine-sandbox disable >/dev/null 2>&1");
-    (void)r;
+    const char *action = state ? "enable" : "disable";
+    GError *err = NULL;
+    GSubprocess *proc = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+        &err,
+        "/usr/bin/gleam-wine-sandbox",
+        action,
+        NULL);
+    bool ok = false;
+    if (proc) {
+        ok = g_subprocess_wait_check(proc, NULL, &err);
+        g_object_unref(proc);
+    }
+    if (!ok) {
+        gtk_label_set_text(GTK_LABEL(ui->sandbox_status),
+                           "Failed to update sandbox setting. Check permissions in ~/.config/cutefish-compat.");
+        if (err) g_error_free(err);
+        gtk_switch_set_state(sw, !state);
+        return TRUE;
+    }
+    gtk_switch_set_state(sw, state);
     gtk_label_set_text(GTK_LABEL(ui->sandbox_status),
         state ? "Protected: Windows apps can only see Desktop, Documents, Downloads, Pictures, Music & Videos."
               : "Unrestricted: Windows apps have full Z:\\ Linux filesystem access.");
-    return FALSE;
+    return TRUE;
 }
 
 int main(int argc, char **argv) {
-    /* Let GTK3 cleanly negotiate Wayland or XWayland (fixes launch failures on some configs) */
     gtk_init(&argc, &argv);
 
     BootUI ui;
@@ -222,10 +450,11 @@ int main(int argc, char **argv) {
     gtk_css_provider_load_from_data(css, theme, -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
 
     ui.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(ui.window), "Gleam Boot & Sandbox");
-    gtk_window_set_default_size(GTK_WINDOW(ui.window), 520, 440);
+    gtk_window_set_default_size(GTK_WINDOW(ui.window), 540, 440);
     gtk_window_set_resizable(GTK_WINDOW(ui.window), FALSE);
     g_signal_connect(ui.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
@@ -255,13 +484,23 @@ int main(int argc, char **argv) {
     GtkWidget *os_lbl = gtk_label_new("Default OS:");
     gtk_box_pack_start(GTK_BOX(row1), os_lbl, FALSE, FALSE, 0);
     ui.os_combo = gtk_combo_box_text_new();
+
     char cur_def[256];
     int cur_to = 3;
     load_current_grub_cfg(cur_def, sizeof(cur_def), &cur_to);
+
     int active_idx = 0;
+    bool is_num = cur_def[0] != '\0';
+    for (const char *p = cur_def; *p; p++) {
+        if (!isdigit((unsigned char)*p)) { is_num = false; break; }
+    }
+    if (is_num) {
+        int n = atoi(cur_def);
+        if (n >= 0 && n < ui.entry_count) active_idx = n;
+    }
     for (int i = 0; i < ui.entry_count; i++) {
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.os_combo), ui.entries[i]);
-        if (strcmp(cur_def, ui.entries[i]) == 0) active_idx = i;
+        if (!is_num && strcmp(cur_def, ui.entries[i]) == 0) active_idx = i;
     }
     gtk_combo_box_set_active(GTK_COMBO_BOX(ui.os_combo), active_idx);
     gtk_box_pack_start(GTK_BOX(row1), ui.os_combo, TRUE, TRUE, 0);
@@ -276,7 +515,12 @@ int main(int argc, char **argv) {
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(ui.timeout_combo), "5", "5 seconds");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(ui.timeout_combo), "10", "10 seconds");
     char to_str[16];
-    snprintf(to_str, sizeof(to_str), "%d", (cur_to == 0 || cur_to == 3 || cur_to == 5 || cur_to == 10) ? cur_to : 3);
+    snprintf(to_str, sizeof(to_str), "%d", cur_to);
+    if (cur_to != 0 && cur_to != 3 && cur_to != 5 && cur_to != 10) {
+        char custom_lbl[48];
+        snprintf(custom_lbl, sizeof(custom_lbl), "%d seconds (Custom)", cur_to);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(ui.timeout_combo), to_str, custom_lbl);
+    }
     gtk_combo_box_set_active_id(GTK_COMBO_BOX(ui.timeout_combo), to_str);
     gtk_box_pack_start(GTK_BOX(row2), ui.timeout_combo, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(bcard), row2, FALSE, FALSE, 0);
@@ -288,10 +532,10 @@ int main(int argc, char **argv) {
     g_signal_connect(ui.win_btn, "clicked", G_CALLBACK(on_reboot_windows), &ui);
     gtk_box_pack_start(GTK_BOX(bacts), ui.win_btn, FALSE, FALSE, 0);
 
-    GtkWidget *save_btn = gtk_button_new_with_label("Save Boot Order");
-    gtk_style_context_add_class(gtk_widget_get_style_context(save_btn), "pill-btn");
-    g_signal_connect(save_btn, "clicked", G_CALLBACK(on_save_boot), &ui);
-    gtk_box_pack_end(GTK_BOX(bacts), save_btn, FALSE, FALSE, 0);
+    ui.save_btn = gtk_button_new_with_label("Save Boot Order");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ui.save_btn), "pill-btn");
+    g_signal_connect(ui.save_btn, "clicked", G_CALLBACK(on_save_boot), &ui);
+    gtk_box_pack_end(GTK_BOX(bacts), ui.save_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bcard), bacts, FALSE, FALSE, 0);
 
     ui.status_lbl = gtk_label_new(ui.has_windows

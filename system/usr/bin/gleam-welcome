@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# GleamOS 1.1 First-Boot Welcome & Starter Pack Installer
+# GleamOS 1.2.3 First-Boot Welcome & Starter Pack Installer
 set -euo pipefail
 
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
 source /usr/libexec/cutefish-compat/common.sh
-
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
-export GDK_BACKEND=wayland
+cf_init_wayland_env
 
 UI="/usr/libexec/cutefish-compat/gleam-welcome-ui"
 DONE_FLAG="${HOME}/.config/gleam/welcome-done"
@@ -15,7 +12,7 @@ DONE_FLAG="${HOME}/.config/gleam/welcome-done"
 case "${1:-}" in
     --autostart)
         # Never pop up Welcome inside the Live ISO installer session
-        if [[ -d /run/live/medium ]] || [[ "$(whoami)" == "gleam" && -f /usr/share/applications/cutefish-installer.desktop && -d /run/live ]]; then
+        if [[ -d /run/live/medium ]] || [[ "$(id -un)" == "gleam" && -d /run/live ]]; then
             exit 0
         fi
         if [[ -f "$DONE_FLAG" ]]; then
@@ -31,9 +28,9 @@ case "${1:-}" in
                 cf_run_in_terminal "GleamOS — Everyday Essentials Pack" bash -c '
                     set -euo pipefail
                     echo "Installing Everyday Essentials (VLC, LibreOffice, Firefox)..."
-                    sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
                     sudo apt-get update
-                    sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends vlc libreoffice firefox-esr || true
+                    sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends \
+                        vlc libreoffice firefox-esr || true
                     echo ""
                     echo "=== Everyday Essentials Pack Ready! ==="
                 '
@@ -54,9 +51,10 @@ case "${1:-}" in
             dev)
                 cf_run_in_terminal "GleamOS — Developer Pack" bash -c '
                     set -euo pipefail
-                    echo "Installing Developer Pack (Git, Build Tools, Python3, Node.js, VSCodium)..."
+                    echo "Installing Developer Pack (Git, Build Tools, Python3, Node.js, Distrobox, VSCodium)..."
                     sudo apt-get update
-                    sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends git build-essential python3-pip python3-venv nodejs npm curl || true
+                    sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends \
+                        git build-essential python3-pip python3-venv nodejs npm curl podman distrobox || true
                     flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
                     flatpak install --user -y flathub com.vscodium.codium || true
                     echo ""

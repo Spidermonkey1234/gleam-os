@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# GleamOS 1.0 Wallpaper & Live Video Controller
+# GleamOS 1.2.3 Wallpaper & Live Video Controller
 # Usage:
-#   gleam-wallpaper                 -> Open Gleam Wallpaper liquid-glass UI
-#   gleam-wallpaper set-static PATH -> Switch to static wallpaper (stops live daemon)
-#   gleam-wallpaper set-video PATH  -> Start/reload hardware-decoded live video wallpaper
-#   gleam-wallpaper set-auto 1|0    -> Enable/disable automatic Light/Dark wallpaper sync
-#   gleam-wallpaper apply           -> Apply saved ~/.config/gleam/wallpaper.conf
-#   gleam-wallpaper sync-daemon     -> Background listener for Light/Dark Mode changes
+#   gleam-wallpaper                    -> Open Gleam Wallpaper Studio UI
+#   gleam-wallpaper set-static PATH    -> Switch to static wallpaper (stops live daemon)
+#   gleam-wallpaper set-video PATH     -> Start/reload hardware-decoded live video wallpaper
+#   gleam-wallpaper set-auto 1|0       -> Enable/disable automatic Light/Dark wallpaper sync
+#   gleam-wallpaper set-battery 1|0    -> Enable/disable auto-pause on laptop battery
+#   gleam-wallpaper stop-daemon        -> Cleanly stop the live video wallpaper daemon
+#   gleam-wallpaper apply              -> Apply saved ~/.config/gleam/wallpaper.conf
+#   gleam-wallpaper sync-daemon        -> Resilient background listener for Theme & Settings changes
 set -euo pipefail
+
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
 
 CONF_DIR="${HOME}/.config/gleam"
 CONF="${CONF_DIR}/wallpaper.conf"
@@ -17,14 +23,9 @@ WP_LIGHT_VIDEO="/usr/share/backgrounds/cutefishos/gleam-light-live.mp4"
 WP_DARK_VIDEO="/usr/share/backgrounds/cutefishos/gleam-dark-live.mp4"
 DAEMON="/usr/libexec/cutefish-compat/gleam-wallpaper-daemon"
 UI="/usr/libexec/cutefish-compat/gleam-wallpaper-ui"
+SELF_STAMP="${XDG_RUNTIME_DIR:-/tmp}/gleam-wp-self"
 
 mkdir -p "$CONF_DIR" "${HOME}/.local/share/gleam/wallpapers"
-
-ensure_env() {
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
-    export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
-}
 
 is_dark_mode() {
     gdbus call --session --dest org.cutefish.Services \
@@ -33,18 +34,38 @@ is_dark_mode() {
         org.cutefish.Services.Appearance isDarkMode 2>/dev/null | grep -q "true"
 }
 
+is_lite_or_boost() {
+    if [[ -f "${XDG_RUNTIME_DIR:-/tmp}/gleam-boost.active" ]]; then
+        return 0
+    fi
+    gdbus call --session --dest org.cutefish.Services \
+        --object-path /org/cutefish/Services/Appearance \
+        --method org.freedesktop.DBus.Properties.Get \
+        org.cutefish.Services.Appearance reduceTransparency 2>/dev/null | grep -q "true"
+}
+
+get_current_dbus_wallpaper() {
+    gdbus call --session --dest org.cutefish.Services \
+        --object-path /org/cutefish/Services/Appearance \
+        --method org.freedesktop.DBus.Properties.Get \
+        org.cutefish.Services.Appearance wallpaper 2>/dev/null \
+        | sed -nE "s/.*'([^']+)'.*/\1/p" | awk 'NR==1{print; exit}' || true
+}
+
 read_conf() {
     MODE="static"
     PRESET="light"
     AUTO_SYNC="1"
+    PAUSE_ON_BATTERY="1"
     VIDEO="$WP_LIGHT_VIDEO"
     STATIC="$WP_LIGHT_STATIC"
-    if [ -f "$CONF" ]; then
+    if [[ -f "$CONF" ]]; then
         while IFS='=' read -r k v; do
             case "$k" in
                 mode) MODE="$v" ;;
                 preset) PRESET="$v" ;;
                 auto_sync) AUTO_SYNC="$v" ;;
+                pause_on_battery) PAUSE_ON_BATTERY="$v" ;;
                 video) VIDEO="$v" ;;
                 static) STATIC="$v" ;;
             esac
@@ -53,39 +74,45 @@ read_conf() {
 }
 
 write_conf() {
-    cat > "$CONF" <<EOF
+    local tmp="${CONF}.tmp.$$"
+    cat > "$tmp" <<EOF
 mode=${MODE}
 preset=${PRESET}
 auto_sync=${AUTO_SYNC}
+pause_on_battery=${PAUSE_ON_BATTERY}
 video=${VIDEO}
 static=${STATIC}
 EOF
+    mv -f "$tmp" "$CONF"
 }
 
 apply_static_dbus() {
     local img="$1"
-    [ -f "$img" ] || return 0
-    date +%s > /tmp/gleam-wp-self
+    [[ -f "$img" ]] || return 0
+    date +%s > "$SELF_STAMP"
     gdbus call --session --dest org.cutefish.Services \
         --object-path /org/cutefish/Services/Appearance \
         --method org.cutefish.Services.Appearance.setWallpaper "$img" >/dev/null 2>&1 || true
 }
 
 stop_video_daemon() {
-    pkill -f "[/]usr/libexec/cutefish-compat/gleam-wallpaper-daemon" 2>/dev/null || true
+    systemctl --user stop gleam-wallpaper.service 2>/dev/null || true
+    pkill -u "$UID" -x gleam-wallpaper-daemon 2>/dev/null || true
 }
 
 start_or_reload_video() {
     local vid="$1"
-    [ -f "$vid" ] || return 1
-    if pgrep -f "[/]usr/libexec/cutefish-compat/gleam-wallpaper-daemon" >/dev/null 2>&1; then
-        pkill -USR1 -f "[/]usr/libexec/cutefish-compat/gleam-wallpaper-daemon" 2>/dev/null || true
+    [[ -f "$vid" ]] || return 1
+    if pgrep -u "$UID" -x gleam-wallpaper-daemon >/dev/null 2>&1; then
+        pkill -USR1 -u "$UID" -x gleam-wallpaper-daemon 2>/dev/null || true
+    elif systemctl --user list-unit-files gleam-wallpaper.service >/dev/null 2>&1; then
+        systemctl --user restart gleam-wallpaper.service 2>/dev/null || \
+            nohup "$DAEMON" "$vid" >"${XDG_RUNTIME_DIR:-/tmp}/gleam-wallpaper.log" 2>&1 </dev/null &
     else
-        nohup "$DAEMON" "$vid" >/tmp/gleam-wallpaper.log 2>&1 &
+        nohup "$DAEMON" "$vid" >"${XDG_RUNTIME_DIR:-/tmp}/gleam-wallpaper.log" 2>&1 </dev/null &
     fi
 }
 
-ensure_env
 cmd="${1:-ui}"
 shift || true
 
@@ -93,15 +120,18 @@ case "$cmd" in
     ui|"")
         exec "$UI"
         ;;
+    stop-daemon)
+        stop_video_daemon
+        ;;
     set-static)
         img="${1:-$WP_LIGHT_STATIC}"
         read_conf
         MODE="static"
         STATIC="$img"
         case "$img" in
-            *gleam-dark*) PRESET="dark" ;;
+            *gleam-dark*)  PRESET="dark" ;;
             *gleam-light*) PRESET="light" ;;
-            *) PRESET="custom" ;;
+            *)             PRESET="custom" ;;
         esac
         write_conf
         stop_video_daemon
@@ -113,12 +143,11 @@ case "$cmd" in
         MODE="video"
         VIDEO="$vid"
         case "$vid" in
-            *gleam-dark-live*) PRESET="dark"; STATIC="$WP_DARK_STATIC" ;;
-            *gleam-light-live*) PRESET="light"; STATIC="$WP_LIGHT_STATIC" ;;
-            *) PRESET="custom"; STATIC="$WP_DARK_STATIC" ;;
+            *gleam-dark-live*)  PRESET="dark";   STATIC="$WP_DARK_STATIC" ;;
+            *gleam-light-live*) PRESET="light";  STATIC="$WP_LIGHT_STATIC" ;;
+            *)                  PRESET="custom"; STATIC="$WP_DARK_STATIC" ;;
         esac
         write_conf
-        # Also set matching static backdrop underneath so Overview/lockscreen matches!
         apply_static_dbus "$STATIC"
         start_or_reload_video "$vid"
         ;;
@@ -128,9 +157,18 @@ case "$cmd" in
         AUTO_SYNC="$val"
         write_conf
         ;;
+    set-battery)
+        val="${1:-1}"
+        read_conf
+        PAUSE_ON_BATTERY="$val"
+        write_conf
+        if pgrep -u "$UID" -x gleam-wallpaper-daemon >/dev/null 2>&1; then
+            pkill -USR1 -u "$UID" -x gleam-wallpaper-daemon 2>/dev/null || true
+        fi
+        ;;
     apply)
         read_conf
-        if [ "$AUTO_SYNC" = "1" ] && [ "$PRESET" != "custom" ]; then
+        if [[ "$AUTO_SYNC" == "1" && "$PRESET" != "custom" ]]; then
             if is_dark_mode; then
                 PRESET="dark"
                 STATIC="$WP_DARK_STATIC"
@@ -143,64 +181,73 @@ case "$cmd" in
             write_conf
         fi
         apply_static_dbus "$STATIC"
-        if [ "$MODE" = "video" ] && [ -f "$VIDEO" ]; then
+        if [[ "$MODE" == "video" && -f "$VIDEO" ]] && ! is_lite_or_boost; then
             start_or_reload_video "$VIDEO"
         else
             stop_video_daemon
         fi
         ;;
     sync-daemon)
-        # Apply saved state on login, then watch darkModeChanged DBus signal
+        # Single-instance guard via flock
+        exec 9>"${XDG_RUNTIME_DIR:-/tmp}/gleam-wallpaper-sync.lock"
+        flock -n 9 || exit 0
+
         sleep 1
         "$0" apply || true
-        gdbus monitor --session --dest org.cutefish.Services \
-            --object-path /org/cutefish/Services/Appearance 2>/dev/null | \
-        while IFS= read -r line; do
-            if echo "$line" | grep -q "wallpaperChanged"; then
-                if echo "$line" | grep -q "00-gleam-live-video.png"; then
-                    # User clicked the "Live Video & Custom" tile inside Cutefish Settings -> Wallpaper!
-                    read_conf
-                    apply_static_dbus "${STATIC:-$WP_LIGHT_STATIC}"
-                    if ! pgrep -f "[/]usr/libexec/cutefish-compat/gleam-wallpaper-ui" >/dev/null 2>&1; then
-                        nohup "$UI" >/tmp/gleam-wallpaper-ui.log 2>&1 </dev/null &
+
+        # Resilient reconnect loop in case org.cutefish.Services restarts
+        while true; do
+            while IFS= read -r line; do
+                if [[ "$line" == *"wallpaperChanged"* ]]; then
+                    if [[ "$line" == *"00-gleam-live-video.png"* ]]; then
+                        read_conf
+                        apply_static_dbus "${STATIC:-$WP_LIGHT_STATIC}"
+                        if ! pgrep -u "$UID" -x gleam-wallpaper-ui >/dev/null 2>&1; then
+                            nohup "$UI" >"${XDG_RUNTIME_DIR:-/tmp}/gleam-wallpaper-ui.log" 2>&1 </dev/null &
+                        fi
+                        continue
                     fi
-                    continue
-                fi
-                # If user picked a wallpaper in Cutefish Settings (not from gleam-wallpaper), stop live video immediately!
-                now=$(date +%s)
-                last=$(cat /tmp/gleam-wp-self 2>/dev/null || echo 0)
-                if [ $((now - last)) -ge 2 ]; then
-                    read_conf
-                    if [ "$MODE" = "video" ]; then
+                    now=$(date +%s)
+                    last=$(cat "$SELF_STAMP" 2>/dev/null || echo 0)
+                    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+                    if (( now - last >= 2 )); then
+                        # Persist user's chosen Cutefish Settings wallpaper so it NEVER resets on reboot!
+                        new_wp=$(get_current_dbus_wallpaper)
+                        read_conf
+                        if [[ -n "$new_wp" && -f "$new_wp" && "$new_wp" != *"00-gleam-live-video.png" ]]; then
+                            STATIC="$new_wp"
+                        fi
                         MODE="static"
                         PRESET="custom"
                         write_conf
                         stop_video_daemon
                     fi
-                fi
-            elif echo "$line" | grep -q "darkModeChanged"; then
-                read_conf
-                if [ "$AUTO_SYNC" = "1" ] && [ "$PRESET" != "custom" ]; then
-                    if echo "$line" | grep -q "true"; then
-                        PRESET="dark"
-                        STATIC="$WP_DARK_STATIC"
-                        VIDEO="$WP_DARK_VIDEO"
-                    else
-                        PRESET="light"
-                        STATIC="$WP_LIGHT_STATIC"
-                        VIDEO="$WP_LIGHT_VIDEO"
+                elif [[ "$line" == *"darkModeChanged"* ]]; then
+                    read_conf
+                    if [[ "$AUTO_SYNC" == "1" && "$PRESET" != "custom" ]]; then
+                        if [[ "$line" == *"true"* ]]; then
+                            PRESET="dark"
+                            STATIC="$WP_DARK_STATIC"
+                            VIDEO="$WP_DARK_VIDEO"
+                        else
+                            PRESET="light"
+                            STATIC="$WP_LIGHT_STATIC"
+                            VIDEO="$WP_LIGHT_VIDEO"
+                        fi
+                        write_conf
+                        apply_static_dbus "$STATIC"
+                        if [[ "$MODE" == "video" ]] && ! is_lite_or_boost; then
+                            start_or_reload_video "$VIDEO"
+                        fi
                     fi
-                    write_conf
-                    apply_static_dbus "$STATIC"
-                    if [ "$MODE" = "video" ]; then
-                        start_or_reload_video "$VIDEO"
-                    fi
                 fi
-            fi
+            done < <(gdbus monitor --session --dest org.cutefish.Services \
+                        --object-path /org/cutefish/Services/Appearance 2>/dev/null || true)
+            sleep 2
         done
         ;;
     *)
-        echo "Usage: gleam-wallpaper [ui|set-static PATH|set-video PATH|set-auto 1|0|apply|sync-daemon]"
+        echo "Usage: gleam-wallpaper [ui|set-static PATH|set-video PATH|set-auto 1|0|set-battery 1|0|stop-daemon|apply|sync-daemon]" >&2
         exit 1
         ;;
 esac

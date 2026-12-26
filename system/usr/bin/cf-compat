@@ -3,6 +3,7 @@ set -euo pipefail
 
 # shellcheck source=/usr/libexec/cutefish-compat/common.sh
 source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
 
 usage() {
     cat <<'EOF'
@@ -13,23 +14,17 @@ Usage:
   cf-compat run <file> [args...]            Run/install .AppImage .deb .rpm .flatpakref
                                             .exe .msi .bat .cmd .lnk .apk .xapk .apkm
                                             .dmg .pkg .app .zip .7z .rar .tar.* .iso
-  cf-compat enable <layer>                  Setup: linux | distrobox | windows | gaming | android | android-gapps | macos
+  cf-compat enable <layer>                  Setup: linux | distrobox | windows | gaming |
+                                                   android | android-gapps | android-arm | macos
   cf-compat stop [all|windows|android|macos] Stop idle/running compatibility runtimes to reclaim RAM
   cf-compat clean                           Clear temporary caches
 EOF
 }
 
-decode_target_uri() {
-    local raw="$1"
-    if [[ "$raw" == file://* ]]; then
-        python3 -c 'import sys, urllib.parse; u = urllib.parse.urlparse(sys.argv[1]); print(urllib.parse.unquote(u.path))' "$raw" 2>/dev/null || printf '%s\n' "${raw#file://}"
-    else
-        printf '%s\n' "$raw"
-    fi
-}
-
 cmd_status() {
-    echo "GleamOS 1.2.2 — Universal App Compatibility Status"
+    local gver
+    gver=$(tr -d ' \r\n' < /etc/gleam/version 2>/dev/null || echo "1.2.3")
+    echo "GleamOS ${gver} — Universal App Compatibility Status"
     echo "--------------------------------------------------"
 
     local fp_state="not installed"
@@ -37,7 +32,9 @@ cmd_status() {
     local db_state="optional (run: cf-compat enable distrobox)"
     command -v distrobox >/dev/null 2>&1 && db_state="ready"
     local gm_state="optional (run: cf-compat enable gaming)"
-    if command -v steam >/dev/null 2>&1 || flatpak list --app 2>/dev/null | grep -qiE 'steam|heroic'; then
+    local fp_apps=""
+    fp_apps=$(flatpak list --app 2>/dev/null || true)
+    if command -v steam >/dev/null 2>&1 || printf '%s' "$fp_apps" | grep -qiE 'steam|heroic'; then
         gm_state="ready (GameMode + Proton)"
     fi
     printf "  %-16s %s\n" "Linux/Flatpak:" "$fp_state"
@@ -84,24 +81,25 @@ cmd_status() {
 }
 
 cmd_run() {
-    if [[ $# -lt 1 ]]; then
+    if [[ $# -lt 1 || -z "${1:-}" ]]; then
         echo "Error: missing file path." >&2
         exit 1
     fi
     local target
-    target=$(decode_target_uri "$1")
+    target=$(cf_decode_uri "$1")
     shift
     local lower="${target,,}"
 
-    # 2-second per-target debounce + instant visual launch feedback (prevents duplicate windows on older PCs)
-    local deb_key
+    # 2-second per-target debounce in private XDG_RUNTIME_DIR (prevents duplicate windows on older PCs)
+    local deb_key deb_dir deb_file now_s prev_s
     deb_key=$(printf '%s' "$target" | sha256sum | awk '{print $1}')
-    local deb_file="/tmp/gleam-launch-${UID}-${deb_key}"
-    local now_s
+    deb_dir="${XDG_RUNTIME_DIR:-/tmp}/gleam-debounce"
+    mkdir -p "$deb_dir" 2>/dev/null || true
+    deb_file="${deb_dir}/${deb_key}"
     now_s=$(date +%s)
     if [[ -f "$deb_file" ]]; then
-        local prev_s
         prev_s=$(cat "$deb_file" 2>/dev/null || echo 0)
+        [[ "$prev_s" =~ ^[0-9]+$ ]] || prev_s=0
         if (( now_s - prev_s < 2 )); then
             exit 0
         fi
@@ -110,19 +108,19 @@ cmd_run() {
 
     case "$lower" in
         appstream:*|*.appimage|*.flatpakref|*.flatpak|*.deb|*.rpm|*.sh|*.run|*.bin|*.jar)
-            cf_notify "GleamOS" "Opening $(basename "${target#appstream:}")..."
+            cf_notify "GleamOS" "Opening $(basename -- "${target#appstream:}")..."
             exec "$CF_LIBEXEC/handle-linux.sh" "$target" "$@"
             ;;
         *.exe|*.msi|*.bat|*.cmd|*.lnk)
-            cf_notify "Windows App" "Launching $(basename "$target")..."
+            cf_notify "Windows App" "Launching $(basename -- "$target")..."
             exec "$CF_LIBEXEC/handle-windows.sh" "$target" "$@"
             ;;
         *.apk|*.xapk|*.apkm)
-            cf_notify "Android App" "Preparing $(basename "$target")..."
+            cf_notify "Android App" "Preparing $(basename -- "$target")..."
             exec "$CF_LIBEXEC/handle-android.sh" "$target" "$@"
             ;;
         *.dmg|*.pkg|*.app)
-            cf_notify "macOS App (Preview)" "Opening $(basename "$target")..."
+            cf_notify "macOS App (Preview)" "Opening $(basename -- "$target")..."
             exec "$CF_LIBEXEC/handle-macos.sh" "$target" "$@"
             ;;
         *.zip|*.7z|*.rar|*.tar|*.tar.gz|*.tgz|*.tar.xz|*.tar.bz2|*.tar.zst|*.cab|*.iso)
@@ -144,9 +142,10 @@ cmd_enable() {
         gaming)        exec "$CF_LIBEXEC/handle-windows.sh" --setup-gaming "$@" ;;
         android)       exec "$CF_LIBEXEC/handle-android.sh" --setup "$@" ;;
         android-gapps) exec "$CF_LIBEXEC/handle-android.sh" --setup --gapps "$@" ;;
+        android-arm)   exec "$CF_LIBEXEC/handle-android.sh" --install-arm "$@" ;;
         macos)         exec "$CF_LIBEXEC/handle-macos.sh" --setup "$@" ;;
         *)
-            echo "Unknown layer: '$layer'. Expected: linux, distrobox, windows, gaming, android, android-gapps, macos" >&2
+            echo "Unknown layer: '$layer'. Expected: linux, distrobox, windows, gaming, android, android-gapps, android-arm, macos" >&2
             exit 1
             ;;
     esac
@@ -154,6 +153,7 @@ cmd_enable() {
 
 cmd_stop() {
     local target="${1:-all}"
+    local warn=""
     if [[ "$target" == "all" || "$target" == "windows" ]]; then
         if command -v wineserver >/dev/null 2>&1; then
             WINEPREFIX="$CF_DATA_DIR/wine-prefix" wineserver -k 2>/dev/null || true
@@ -164,7 +164,11 @@ cmd_stop() {
             waydroid session stop 2>/dev/null || true
             pkill -u "$UID" -f 'waydroid (session|show-full-ui)' 2>/dev/null || true
             if systemctl is-active --quiet waydroid-container.service 2>/dev/null; then
-                pkexec systemctl stop waydroid-container.service 2>/dev/null || sudo -n systemctl stop waydroid-container.service 2>/dev/null || true
+                sudo -n systemctl stop waydroid-container.service 2>/dev/null \
+                    || pkexec systemctl stop waydroid-container.service 2>/dev/null || true
+                if systemctl is-active --quiet waydroid-container.service 2>/dev/null; then
+                    warn=" (Android container still active — run: sudo systemctl stop waydroid-container)"
+                fi
             fi
         fi
     fi
@@ -173,7 +177,7 @@ cmd_stop() {
             darling shutdown 2>/dev/null || true
         fi
     fi
-    cf_notify "Runtimes Stopped" "Stopped $target compatibility layer(s) to free RAM."
+    cf_notify "Runtimes Stopped" "Stopped ${target} compatibility layer(s) to free RAM.${warn}"
 }
 
 cmd_clean() {

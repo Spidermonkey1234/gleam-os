@@ -1,0 +1,68 @@
+#!/bin/sh
+# GleamOS 1.2.3 — Keep initrd.img compact (<60 MB) for universal BIOS 4.6.5 / ISOLINUX & UEFI boot (Issue #24)
+# Runs DEAD LAST (after kms, plymouth, udev, live, zz-busybox):
+#   1. Flushes queued kernel modules into $DESTDIR (apply_add_modules).
+#   2. Defers giant GPU KMS drivers & firmware (amdgpu/radeon/i915/xe/nouveau — ~160 MB uncompressed)
+#      to rootfs udev probing right after switch_root (~1.5s later). Built-in efifb/vesafb drives
+#      the early Plymouth splash cleanly on all UEFI & Legacy BIOS systems, and full Mesa/DRM
+#      drivers + 100% of firmware load automatically from rootfs before cutefish-dm starts!
+#   3. Strips datacenter 100GbE server NIC firmware and stray i386 libs from initrd only.
+# Every storage, USB, NVMe, Intel VMD, RAID, and filesystem driver stays 100% intact in initrd.
+PREREQ="kms plymouth udev live zz-busybox"
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+# Flush queued modules into $DESTDIR before pruning oversized GPU/server-NIC payloads
+if [ -n "${__MODULES_TO_ADD:-}" ] && [ -s "${__MODULES_TO_ADD}" ]; then
+    apply_add_modules || true
+fi
+
+# Defer giant GPU KMS modules & their ~160 MB firmware blobs to rootfs udev (after switch_root)
+rm -rf "${DESTDIR}/lib/modules/"*/kernel/drivers/gpu/drm/amd \
+       "${DESTDIR}/usr/lib/modules/"*/kernel/drivers/gpu/drm/amd \
+       "${DESTDIR}/lib/modules/"*/kernel/drivers/gpu/drm/radeon \
+       "${DESTDIR}/usr/lib/modules/"*/kernel/drivers/gpu/drm/radeon \
+       "${DESTDIR}/lib/modules/"*/kernel/drivers/gpu/drm/nouveau \
+       "${DESTDIR}/usr/lib/modules/"*/kernel/drivers/gpu/drm/nouveau \
+       "${DESTDIR}/lib/modules/"*/kernel/drivers/gpu/drm/i915 \
+       "${DESTDIR}/usr/lib/modules/"*/kernel/drivers/gpu/drm/i915 \
+       "${DESTDIR}/lib/modules/"*/kernel/drivers/gpu/drm/xe \
+       "${DESTDIR}/usr/lib/modules/"*/kernel/drivers/gpu/drm/xe \
+       "${DESTDIR}/lib/firmware/nvidia" \
+       "${DESTDIR}/usr/lib/firmware/nvidia" \
+       "${DESTDIR}/lib/firmware/amdgpu" \
+       "${DESTDIR}/usr/lib/firmware/amdgpu" \
+       "${DESTDIR}/lib/firmware/radeon" \
+       "${DESTDIR}/usr/lib/firmware/radeon" \
+       "${DESTDIR}/lib/firmware/i915" \
+       "${DESTDIR}/usr/lib/firmware/i915" \
+       "${DESTDIR}/lib/firmware/xe" \
+       "${DESTDIR}/usr/lib/firmware/xe" 2>/dev/null || true
+
+# Remove datacenter/enterprise 100GbE NIC firmware not needed for desktop/laptop live boot
+rm -rf "${DESTDIR}/usr/lib/firmware/intel/ice" \
+       "${DESTDIR}/lib/firmware/intel/ice" \
+       "${DESTDIR}/usr/lib/firmware/qed" \
+       "${DESTDIR}/lib/firmware/qed" \
+       "${DESTDIR}/usr/lib/firmware/cxgb4" \
+       "${DESTDIR}/lib/firmware/cxgb4" \
+       "${DESTDIR}/usr/lib/firmware/phanfw.bin" \
+       "${DESTDIR}/lib/firmware/phanfw.bin" \
+       "${DESTDIR}/usr/lib/firmware/bnx2x" \
+       "${DESTDIR}/lib/firmware/bnx2x" \
+       "${DESTDIR}/usr/lib/firmware/netronome" \
+       "${DESTDIR}/lib/firmware/netronome" \
+       "${DESTDIR}/usr/lib/firmware/liquidio" \
+       "${DESTDIR}/lib/firmware/liquidio" \
+       "${DESTDIR}/usr/lib/firmware/qlogic" \
+       "${DESTDIR}/lib/firmware/qlogic" 2>/dev/null || true
+
+# Remove any stray 32-bit i386 libraries
+rm -rf "${DESTDIR}/lib/i386-linux-gnu" \
+       "${DESTDIR}/usr/lib/i386-linux-gnu" 2>/dev/null || true
+
+exit 0

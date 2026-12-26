@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# cf-focus — Game-Aware Background Freezer for Cutefish Flow Edition
-# Freezes heavy background apps (browsers, updaters, chat renderers) while a game
-# is running so 100% of CPU, RAM bandwidth, and disk I/O go to your game, then
-# unfreezes everything cleanly on exit.
+# cf-focus — Game-Aware Background Freezer for GleamOS 1.2.3
+# Freezes heavy background apps (browsers, IDEs, indexers) while a game runs
+# so CPU, RAM bandwidth & disk I/O go to your game, while preserving voice chat
+# and ancestor processes. Cleanly unfreezes everything on exit.
 
 STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/cf-focus-frozen.pids"
-FREEZE_TARGETS="chromium|chrome|firefox|brave|discord|vesktop|slack|electron|code|tracker-miner"
+FREEZE_REGEX='^(chromium|chrome|firefox|firefox-esr|brave|brave-browser|slack|code|codium|tracker-miner|baloo_file)'
 
 usage() {
     cat <<'EOF'
-cf-focus — Cutefish Flow Game Focus & Background Freezer
+cf-focus — GleamOS Game Focus & Background Freezer
 
 Usage:
   cf-focus run <command> [args...]   Freeze background apps, run game with GameMode, unfreeze on exit
@@ -21,17 +21,34 @@ Usage:
 EOF
 }
 
+collect_ancestors() {
+    local p="$$" ppid
+    local list=" $p "
+    while [[ "$p" =~ ^[0-9]+$ && "$p" -gt 1 ]]; do
+        ppid=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null || echo 0)
+        [[ "$ppid" =~ ^[0-9]+$ && "$ppid" -gt 1 ]] || break
+        list+="${ppid} "
+        p="$ppid"
+    done
+    printf '%s' "$list"
+}
+
 freeze_bg() {
     : > "$STATE_FILE"
+    local ancestors
+    ancestors=$(collect_ancestors)
     local count=0
     local pid comm
     while read -r pid comm; do
-        [[ -z "$pid" || "$pid" == "$$" ]] && continue
-        if kill -STOP "$pid" 2>/dev/null; then
-            echo "$pid" >> "$STATE_FILE"
-            count=$((count + 1))
+        [[ -z "$pid" ]] && continue
+        [[ "$ancestors" == *" $pid "* ]] && continue
+        if printf '%s' "$comm" | grep -qiE "$FREEZE_REGEX"; then
+            if kill -STOP "$pid" 2>/dev/null; then
+                echo "$pid" >> "$STATE_FILE"
+                count=$((count + 1))
+            fi
         fi
-    done < <(ps -u "$UID" -o pid=,comm= | grep -iE "$FREEZE_TARGETS" || true)
+    done < <(ps -u "$UID" -o pid=,comm= || true)
     echo "cf-focus: froze $count background process(es) (0% CPU / 0% disk I/O)."
 }
 
@@ -40,7 +57,8 @@ unfreeze_bg() {
     local count=0
     local pid
     while read -r pid; do
-        [[ -z "$pid" ]] && continue
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        [[ -d "/proc/$pid" ]] || continue
         if kill -CONT "$pid" 2>/dev/null; then
             count=$((count + 1))
         fi
@@ -56,12 +74,14 @@ case "${1:-}" in
             echo "Error: missing command to run." >&2
             exit 1
         fi
-        trap unfreeze_bg EXIT INT TERM
+        trap unfreeze_bg EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         freeze_bg
         if command -v gamemoderun >/dev/null 2>&1; then
             gamemoderun "$@"
         else
-            nice -n -5 "$@" 2>/dev/null || "$@"
+            "$@"
         fi
         ;;
     freeze)

@@ -1,0 +1,10 @@
+# GleamOS 1.2.3 — Protect GleamOS branding, compositor & shell from upstream Cutefish nightly APT overwrites
+# Prevents `apt upgrade` or `gleam update --with-system` from reverting GleamOS back to Cutefish 1.0 (Issue #14).
+# Debian 13 security updates, kernels, Mesa, PipeWire, Wine, and Flatpak apps still update normally.
+Package: cutefish-* xdg-desktop-portal-cutefish libcutefish*
+Pin: release a=trixie-nightly
+Pin-Priority: -1
+
+Package: cutefish-* xdg-desktop-portal-cutefish libcutefish*
+Pin: origin "download.cutefish.org"
+Pin-Priority: -1

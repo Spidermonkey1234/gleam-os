@@ -1,29 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# gleam — Unified CLI for GleamOS 1.2 ("One desktop. Every app.")
+# gleam — Unified CLI for GleamOS ("One desktop. Every app.")
+GVER=$(tr -d ' \r\n' < /etc/gleam/version 2>/dev/null || echo "1.2.3")
 
 usage() {
-    cat <<'EOF'
-GleamOS 1.2 — Unified Command-Line Interface
+    cat <<EOF
+GleamOS ${GVER} — Unified Command-Line Interface
 
 Usage:
   gleam status                          Show universal app runtime status & RAM usage
   gleam run <file> [args...]            Launch Linux, Windows, Android, macOS, or archive files
-  gleam enable <layer>                  Setup: linux | distrobox | windows | gaming | android | macos
+  gleam enable <layer>                  Setup: linux | distrobox | windows | gaming |
+                                               android | android-gapps | android-arm | macos
   gleam stop [all|windows|android|macos] Stop idle runtimes to reclaim RAM
   gleam clean                           Clear temporary caches
   gleam focus <run|freeze|unfreeze>     Freeze background apps while gaming (0% CPU/IO)
   gleam boost [on|off|toggle|run <cmd>] Auto Game Boost (Win+G: Lite mode + freeze + GameMode)
   gleam bench [--cli]                   Live RAM vs Windows 11 Flex & System Health Card (Win+B)
-  gleam clip                            Open Clipboard History Manager (Win+V)
-  gleam shot [--full]                   Smart Screenshot to ~/Pictures/Screenshots + Clipboard (Win+Shift+S)
+  gleam clip                            Open native Clipboard History (Win+V)
+  gleam shot [--full]                   Smart Screenshot Overlay / Capture (Win+Shift+S)
   gleam webapps                         Turn any website into a standalone Dock app (0 MB idle)
   gleam welcome                         Open First-Boot Welcome & Starter Packs
   gleam doctor [--fix]                  Self-healing hardware, audio, Wi-Fi, GPU & ZRAM doctor
   gleam spotlight                       Open native liquid-glass Gleam Search (Win / Alt+Space)
   gleam store                           Open Gleam Store (Flathub & APT apps)
-  gleam update [check|apply|rollback]   1-click OTA updates with automatic rollback snapshots
+  gleam update [check|apply|rollback]   1-click signed OTA updates with rollback snapshots
   gleam lite [on|off|toggle|status]     Toggle Lite / Max-FPS Mode (old PCs & gaming)
   gleam glass                           Open Advanced Liquid Glass & Dock Settings
   gleam wallpaper                       Open 4K Static & Live Video Wallpaper Studio

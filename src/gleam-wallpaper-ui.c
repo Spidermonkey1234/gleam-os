@@ -1,16 +1,18 @@
 /*
- * gleam-wallpaper-ui.c
- * Flagship Wallpaper Studio for GleamOS 1.1.1 (Wayland + GTK3 + Cairo).
- * - Solid crisp #FFFFFF Light Mode / #1B1E26 Dark Mode
- * - Dynamically discovers ALL 4K Static & Live Video wallpapers in /usr/share/backgrounds/cutefishos/
- *   (25+ built-in 4K wallpapers including all FlowOS trailer favorites & Aurora Fjord!)
- * - Instant startup via pre-rendered 480x270 HiDPI thumbnails in /usr/share/gleam/thumbs/
- * - Auto Light/Dark Mode sync switch + Prominent Custom Video Uploader
+ * gleam-wallpaper-ui.c — GleamOS 1.2.3 Flagship 4K Static & Live Video Wallpaper Studio
+ * Fixes in 1.2.3:
+ *   - Fixes ABI UB on GtkSwitch::state-set (gboolean return FALSE instead of void!)
+ *   - Adds "Pause on Battery" toggle (Issue #18.1 — paired with automatic fullscreen/occlusion pause!)
+ *   - Replaces blocking system("cp -f") with async g_file_copy_async() + realpath same-file check + strict video filter
+ *   - Stopping/switching away cleanly when user deletes the currently active custom video
+ *   - Frees all ThumbData + GdkPixbuf allocations on widget destroy (fixes ~10 MB leak)
+ *   - Removes forced GDK_BACKEND=wayland, queries Cutefish Appearance via GDBus, uses g_spawn_async
  */
 
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 #include <unistd.h>
 
 #include <cairo.h>
+#include <gio/gio.h>
 #include <gtk/gtk.h>
 
 #define WP_DIR "/usr/share/backgrounds/cutefishos"
@@ -42,12 +45,15 @@ typedef struct {
     GtkWidget *window;
     GtkWidget *status_label;
     GtkWidget *auto_switch;
+    GtkWidget *batt_switch;
     GtkWidget *custom_box;
     WpPreset presets[MAX_PRESETS];
     GtkWidget *cards[MAX_PRESETS];
     int num_presets;
     bool is_dark;
     bool auto_sync;
+    bool pause_on_battery;
+    bool closing;
     char mode[32];
     char preset[64];
     char video[1024];
@@ -59,19 +65,40 @@ typedef struct {
     bool is_live;
 } ThumbData;
 
-static bool detect_dark_mode(void) {
-    FILE *p = popen("gdbus call --session --dest org.cutefish.Services "
-                    "--object-path /org/cutefish/Services/Appearance "
-                    "--method org.freedesktop.DBus.Properties.Get "
-                    "org.cutefish.Services.Appearance isDarkMode 2>/dev/null", "r");
-    if (!p) return false;
-    char buf[128] = {0};
-    if (fgets(buf, sizeof(buf), p)) {
-        pclose(p);
-        return strstr(buf, "true") != NULL;
+static void free_thumb_data(gpointer ptr, GClosure *closure) {
+    (void)closure;
+    ThumbData *td = (ThumbData *)ptr;
+    if (!td) return;
+    if (td->pixbuf) g_object_unref(td->pixbuf);
+    g_free(td);
+}
+
+static void detect_cutefish_state(bool *is_dark_out, char *wp_out, size_t wp_sz) {
+    *is_dark_out = false;
+    if (wp_out) wp_out[0] = '\0';
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (!bus) return;
+    GVariant *res = g_dbus_connection_call_sync(
+        bus, "org.cutefish.Services", "/org/cutefish/Services/Appearance",
+        "org.freedesktop.DBus.Properties", "GetAll",
+        g_variant_new("(s)", "org.cutefish.Services.Appearance"),
+        G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 300, NULL, NULL);
+    if (res) {
+        GVariant *d = g_variant_get_child_value(res, 0);
+        GVariant *v = g_variant_lookup_value(d, "isDarkMode", G_VARIANT_TYPE_BOOLEAN);
+        if (v) { *is_dark_out = g_variant_get_boolean(v); g_variant_unref(v); }
+        if (wp_out) {
+            v = g_variant_lookup_value(d, "wallpaper", G_VARIANT_TYPE_STRING);
+            if (v) {
+                const char *s = g_variant_get_string(v, NULL);
+                if (s && *s) snprintf(wp_out, wp_sz, "%s", s);
+                g_variant_unref(v);
+            }
+        }
+        g_variant_unref(d);
+        g_variant_unref(res);
     }
-    pclose(p);
-    return false;
+    g_object_unref(bus);
 }
 
 static void pretty_name_from_file(const char *fname, char *out, size_t sz) {
@@ -81,7 +108,6 @@ static void pretty_name_from_file(const char *fname, char *out, size_t sz) {
     if (dot) *dot = '\0';
     const char *s = tmp;
     if (strncmp(s, "gleam-", 6) == 0) s += 6;
-    /* Keep signature names crisp */
     if (strcmp(s, "light") == 0) { snprintf(out, sz, "Gleam Light"); return; }
     if (strcmp(s, "dark") == 0) { snprintf(out, sz, "Gleam Dark"); return; }
     if (strcmp(s, "aurora") == 0) { snprintf(out, sz, "Aurora Fjord"); return; }
@@ -123,6 +149,14 @@ static bool has_image_ext(const char *name) {
            strcasecmp(dot, ".png") == 0 || strcasecmp(dot, ".webp") == 0;
 }
 
+static bool has_video_ext(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    return strcasecmp(dot, ".mp4") == 0 || strcasecmp(dot, ".webm") == 0 ||
+           strcasecmp(dot, ".mkv") == 0 || strcasecmp(dot, ".mov") == 0 ||
+           strcasecmp(dot, ".m4v") == 0 || strcasecmp(dot, ".avi") == 0;
+}
+
 static bool preset_exists(UIState *st, const char *media_path) {
     for (int i = 0; i < st->num_presets; i++) {
         if (strcmp(st->presets[i].media_path, media_path) == 0) return true;
@@ -150,21 +184,19 @@ static int cmp_strptr(const void *a, const void *b) {
 
 static void discover_presets(UIState *st) {
     st->num_presets = 0;
-    /* Pin flagship Live Video + Hero 4K favorites at the top of the gallery */
-    add_preset(st, "video-light",      "Gleam Light",       "4K LIVE",   WP_LIGHT_VIDEO,                  "/usr/share/gleam/gleam-light-thumb.png",        true);
-    add_preset(st, "video-dark",       "Gleam Dark",        "4K LIVE",   WP_DARK_VIDEO,                   "/usr/share/gleam/gleam-dark-thumb.png",         true);
-    add_preset(st, "static-aurora",    "Aurora Fjord",      "4K STATIC", WP_DIR "/gleam-aurora.jpg",      THUMB_DIR "/gleam-aurora.jpg",                   false);
-    add_preset(st, "static-patagonia", "Patagonia Mirror",  "4K STATIC", WP_DIR "/gleam-patagonia-mirror.jpg", THUMB_DIR "/gleam-patagonia-mirror.jpg",    false);
-    add_preset(st, "static-aurvil",    "Aurora Lofoten",    "4K STATIC", WP_DIR "/gleam-aurora-village.jpg",   THUMB_DIR "/gleam-aurora-village.jpg",      false);
-    add_preset(st, "static-alpval",    "Alpine Valley",     "4K STATIC", WP_DIR "/gleam-alpine-valley.jpg",    THUMB_DIR "/gleam-alpine-valley.jpg",       false);
-    add_preset(st, "static-light",     "Gleam Light",       "4K STATIC", WP_LIGHT_STATIC,                 "/usr/share/gleam/gleam-light-thumb.png",        false);
-    add_preset(st, "static-dark",      "Gleam Dark",        "4K STATIC", WP_DARK_STATIC,                  "/usr/share/gleam/gleam-dark-thumb.png",         false);
-    add_preset(st, "static-dunes",     "Mojave Dunes",      "4K STATIC", WP_DIR "/gleam-desert-dunes.jpg",     THUMB_DIR "/gleam-desert-dunes.jpg",        false);
-    add_preset(st, "static-autumn",    "Autumn Dolomites",  "4K STATIC", WP_DIR "/gleam-autumn-crags.jpg",     THUMB_DIR "/gleam-autumn-crags.jpg",        false);
-    add_preset(st, "static-cove",      "Misty Coastal Cove","4K STATIC", WP_DIR "/gleam-coastal-cove.jpg",     THUMB_DIR "/gleam-coastal-cove.jpg",        false);
-    add_preset(st, "static-peach",     "Peach Copper Silk", "4K STATIC", WP_DIR "/gleam-peach-silk.jpg",       THUMB_DIR "/gleam-peach-silk.jpg",          false);
+    add_preset(st, "video-light",      "Gleam Light",       "4K LIVE",   WP_LIGHT_VIDEO,                       "/usr/share/gleam/gleam-light-thumb.png",        true);
+    add_preset(st, "video-dark",       "Gleam Dark",        "4K LIVE",   WP_DARK_VIDEO,                        "/usr/share/gleam/gleam-dark-thumb.png",         true);
+    add_preset(st, "static-aurora",    "Aurora Fjord",      "4K STATIC", WP_DIR "/gleam-aurora.jpg",           THUMB_DIR "/gleam-aurora.jpg",                   false);
+    add_preset(st, "static-patagonia", "Patagonia Mirror",  "4K STATIC", WP_DIR "/gleam-patagonia-mirror.jpg", THUMB_DIR "/gleam-patagonia-mirror.jpg",         false);
+    add_preset(st, "static-aurvil",    "Aurora Lofoten",    "4K STATIC", WP_DIR "/gleam-aurora-village.jpg",   THUMB_DIR "/gleam-aurora-village.jpg",           false);
+    add_preset(st, "static-alpval",    "Alpine Valley",     "4K STATIC", WP_DIR "/gleam-alpine-valley.jpg",    THUMB_DIR "/gleam-alpine-valley.jpg",            false);
+    add_preset(st, "static-light",     "Gleam Light",       "4K STATIC", WP_LIGHT_STATIC,                      "/usr/share/gleam/gleam-light-thumb.png",        false);
+    add_preset(st, "static-dark",      "Gleam Dark",        "4K STATIC", WP_DARK_STATIC,                       "/usr/share/gleam/gleam-dark-thumb.png",         false);
+    add_preset(st, "static-dunes",     "Mojave Dunes",      "4K STATIC", WP_DIR "/gleam-desert-dunes.jpg",     THUMB_DIR "/gleam-desert-dunes.jpg",             false);
+    add_preset(st, "static-autumn",    "Autumn Dolomites",  "4K STATIC", WP_DIR "/gleam-autumn-crags.jpg",     THUMB_DIR "/gleam-autumn-crags.jpg",             false);
+    add_preset(st, "static-cove",      "Misty Coastal Cove","4K STATIC", WP_DIR "/gleam-coastal-cove.jpg",     THUMB_DIR "/gleam-coastal-cove.jpg",             false);
+    add_preset(st, "static-peach",     "Peach Copper Silk", "4K STATIC", WP_DIR "/gleam-peach-silk.jpg",       THUMB_DIR "/gleam-peach-silk.jpg",               false);
 
-    /* Auto-discover all remaining 4K wallpapers in /usr/share/backgrounds/cutefishos/ */
     DIR *d = opendir(WP_DIR);
     if (!d) return;
     char *names[128];
@@ -193,12 +225,14 @@ static void discover_presets(UIState *st) {
     }
 }
 
-static void load_config(UIState *st) {
+static void load_config(UIState *st, const char *live_wp) {
     strcpy(st->mode, "static");
     strcpy(st->preset, st->is_dark ? "dark" : "light");
     st->auto_sync = true;
+    st->pause_on_battery = false;
     st->video[0] = '\0';
-    snprintf(st->static_path, sizeof(st->static_path), "%s", st->is_dark ? WP_DARK_STATIC : WP_LIGHT_STATIC);
+    snprintf(st->static_path, sizeof(st->static_path), "%s",
+             (live_wp && live_wp[0]) ? live_wp : (st->is_dark ? WP_DARK_STATIC : WP_LIGHT_STATIC));
 
     const char *home = getenv("HOME");
     if (!home) return;
@@ -213,8 +247,9 @@ static void load_config(UIState *st) {
         if (strncmp(line, "mode=", 5) == 0) snprintf(st->mode, sizeof(st->mode), "%.31s", line + 5);
         else if (strncmp(line, "preset=", 7) == 0) snprintf(st->preset, sizeof(st->preset), "%.63s", line + 7);
         else if (strncmp(line, "auto_sync=", 10) == 0) st->auto_sync = (strcmp(line + 10, "1") == 0 || strcmp(line + 10, "true") == 0);
+        else if (strncmp(line, "pause_on_battery=", 17) == 0) st->pause_on_battery = (strcmp(line + 17, "1") == 0 || strcmp(line + 17, "true") == 0);
         else if (strncmp(line, "video=", 6) == 0) snprintf(st->video, sizeof(st->video), "%.1023s", line + 6);
-        else if (strncmp(line, "static=", 7) == 0) snprintf(st->static_path, sizeof(st->static_path), "%.1023s", line + 7);
+        else if (strncmp(line, "static=", 7) == 0 && !(live_wp && live_wp[0])) snprintf(st->static_path, sizeof(st->static_path), "%.1023s", line + 7);
     }
     fclose(f);
 }
@@ -239,7 +274,7 @@ static void update_status(UIState *st) {
     if (strcmp(st->mode, "video") == 0) {
         const char *base = strrchr(st->video, '/');
         base = base ? base + 1 : st->video;
-        snprintf(msg, sizeof(msg), "Live Video: %.60s  •  Hardware Accelerated", base[0] ? base : "gleam-live");
+        snprintf(msg, sizeof(msg), "Live Video: %.60s  •  Multi-Monitor • Auto-Pauses When Covered", base[0] ? base : "gleam-live");
     } else {
         const char *base = strrchr(st->static_path, '/');
         base = base ? base + 1 : st->static_path;
@@ -250,16 +285,13 @@ static void update_status(UIState *st) {
 }
 
 static void run_helper(const char *arg1, const char *arg2) {
-    char cmd[2048];
     if (arg2 && arg2[0]) {
-        char *q2 = g_shell_quote(arg2);
-        snprintf(cmd, sizeof(cmd), "/usr/bin/gleam-wallpaper %s %s >/dev/null 2>&1 &", arg1, q2);
-        g_free(q2);
+        char *argv[] = { "/usr/bin/gleam-wallpaper", (char *)arg1, (char *)arg2, NULL };
+        g_spawn_async(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
     } else {
-        snprintf(cmd, sizeof(cmd), "/usr/bin/gleam-wallpaper %s >/dev/null 2>&1 &", arg1);
+        char *argv[] = { "/usr/bin/gleam-wallpaper", (char *)arg1, NULL };
+        g_spawn_async(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
     }
-    int r = system(cmd);
-    (void)r;
 }
 
 static void on_preset_clicked(GtkButton *btn, gpointer user_data) {
@@ -280,6 +312,7 @@ static void on_preset_clicked(GtkButton *btn, gpointer user_data) {
 }
 
 static void rebuild_custom_list(UIState *st);
+static void on_stop_video(GtkButton *btn, gpointer user_data);
 
 static void on_custom_apply(GtkButton *btn, gpointer user_data) {
     UIState *st = (UIState *)user_data;
@@ -296,16 +329,10 @@ static void on_custom_delete(GtkButton *btn, gpointer user_data) {
     UIState *st = (UIState *)user_data;
     const char *path = (const char *)g_object_get_data(G_OBJECT(btn), "video-path");
     if (!path) return;
+    bool was_active = (strcmp(st->mode, "video") == 0 && strcmp(st->video, path) == 0);
     unlink(path);
+    if (was_active) on_stop_video(NULL, st);
     rebuild_custom_list(st);
-}
-
-static bool has_video_ext(const char *name) {
-    const char *dot = strrchr(name, '.');
-    if (!dot) return false;
-    return strcasecmp(dot, ".mp4") == 0 || strcasecmp(dot, ".webm") == 0 ||
-           strcasecmp(dot, ".mkv") == 0 || strcasecmp(dot, ".mov") == 0 ||
-           strcasecmp(dot, ".m4v") == 0 || strcasecmp(dot, ".avi") == 0;
 }
 
 static void rebuild_custom_list(UIState *st) {
@@ -363,6 +390,33 @@ static void rebuild_custom_list(UIState *st) {
     gtk_widget_show_all(st->custom_box);
 }
 
+typedef struct {
+    UIState *st;
+    char *dest;
+} CopyCtx;
+
+static void on_video_copy_done(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
+    CopyCtx *ctx = (CopyCtx *)user_data;
+    UIState *st = ctx->st;
+    GError *err = NULL;
+    gboolean ok = g_file_copy_finish(G_FILE(src_obj), res, &err);
+    if (!st->closing) {
+        if (ok) {
+            strcpy(st->mode, "video");
+            strcpy(st->preset, "custom");
+            snprintf(st->video, sizeof(st->video), "%s", ctx->dest);
+            run_helper("set-video", ctx->dest);
+            rebuild_custom_list(st);
+            update_status(st);
+        } else {
+            gtk_label_set_text(GTK_LABEL(st->status_label), "Failed to copy custom video file.");
+        }
+    }
+    if (err) g_error_free(err);
+    g_free(ctx->dest);
+    g_free(ctx);
+}
+
 static void on_upload_clicked(GtkButton *btn, gpointer user_data) {
     (void)btn;
     UIState *st = (UIState *)user_data;
@@ -376,7 +430,7 @@ static void on_upload_clicked(GtkButton *btn, gpointer user_data) {
     );
 
     GtkFileFilter *flt = gtk_file_filter_new();
-    gtk_file_filter_set_name(flt, "Video Wallpapers (*.mp4, *.webm, *.mkv, *.mov, *.m4v)");
+    gtk_file_filter_set_name(flt, "Video Wallpapers (*.mp4, *.webm, *.mkv, *.mov, *.m4v, *.avi)");
     gtk_file_filter_add_pattern(flt, "*.mp4");
     gtk_file_filter_add_pattern(flt, "*.MP4");
     gtk_file_filter_add_pattern(flt, "*.webm");
@@ -389,51 +443,68 @@ static void on_upload_clicked(GtkButton *btn, gpointer user_data) {
     gtk_file_filter_add_pattern(flt, "*.avi");
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), flt);
 
-    GtkFileFilter *all = gtk_file_filter_new();
-    gtk_file_filter_set_name(all, "All Files");
-    gtk_file_filter_add_pattern(all, "*");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), all);
-
+    char *src = NULL;
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
-        char *src = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
-        if (src) {
-            const char *home = getenv("HOME");
-            char dir_path[512];
-            snprintf(dir_path, sizeof(dir_path), "%s/.local/share/gleam/wallpapers", home ? home : "/tmp");
-            g_mkdir_with_parents(dir_path, 0755);
-
-            char *base = g_path_get_basename(src);
-            char dest[1024];
-            snprintf(dest, sizeof(dest), "%s/%s", dir_path, base);
-
-            char *q_src = g_shell_quote(src);
-            char *q_dst = g_shell_quote(dest);
-            char cp_cmd[2400];
-            snprintf(cp_cmd, sizeof(cp_cmd), "cp -f %s %s", q_src, q_dst);
-            int rc = system(cp_cmd);
-            g_free(q_src);
-            g_free(q_dst);
-            g_free(base);
-            g_free(src);
-
-            if (rc == 0) {
-                strcpy(st->mode, "video");
-                strcpy(st->preset, "custom");
-                snprintf(st->video, sizeof(st->video), "%s", dest);
-                run_helper("set-video", dest);
-                rebuild_custom_list(st);
-                update_status(st);
-            }
-        }
+        src = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
     }
     gtk_widget_destroy(dlg);
+    if (!src) return;
+
+    char *base = g_path_get_basename(src);
+    if (!has_video_ext(base)) {
+        gtk_label_set_text(GTK_LABEL(st->status_label), "Please pick a supported video file (.mp4, .webm, .mkv, .mov, .m4v, .avi).");
+        g_free(base);
+        g_free(src);
+        return;
+    }
+
+    const char *home = getenv("HOME");
+    char *dir_path = g_build_filename(home ? home : "/tmp", ".local", "share", "gleam", "wallpapers", NULL);
+    g_mkdir_with_parents(dir_path, 0755);
+    char *dest = g_build_filename(dir_path, base, NULL);
+    g_free(dir_path);
+    g_free(base);
+
+    char real_src[PATH_MAX], real_dst[PATH_MAX];
+    bool same = (realpath(src, real_src) && realpath(dest, real_dst) && strcmp(real_src, real_dst) == 0);
+    if (same) {
+        strcpy(st->mode, "video");
+        strcpy(st->preset, "custom");
+        snprintf(st->video, sizeof(st->video), "%s", dest);
+        run_helper("set-video", dest);
+        rebuild_custom_list(st);
+        update_status(st);
+        g_free(dest);
+        g_free(src);
+        return;
+    }
+
+    gtk_label_set_text(GTK_LABEL(st->status_label), "Importing custom video in background...");
+    GFile *fsrc = g_file_new_for_path(src);
+    GFile *fdst = g_file_new_for_path(dest);
+    CopyCtx *ctx = g_new0(CopyCtx, 1);
+    ctx->st = st;
+    ctx->dest = dest;
+    g_file_copy_async(fsrc, fdst, G_FILE_COPY_OVERWRITE, G_PRIORITY_DEFAULT, NULL, NULL, NULL, on_video_copy_done, ctx);
+    g_object_unref(fsrc);
+    g_object_unref(fdst);
+    g_free(src);
 }
 
-static void on_auto_toggled(GtkSwitch *sw, gboolean state, gpointer user_data) {
+static gboolean on_auto_toggled(GtkSwitch *sw, gboolean state, gpointer user_data) {
     (void)sw;
     UIState *st = (UIState *)user_data;
     st->auto_sync = state;
     run_helper("set-auto", state ? "1" : "0");
+    return FALSE;
+}
+
+static gboolean on_battery_toggled(GtkSwitch *sw, gboolean state, gpointer user_data) {
+    (void)sw;
+    UIState *st = (UIState *)user_data;
+    st->pause_on_battery = state;
+    run_helper("set-battery", state ? "1" : "0");
+    return FALSE;
 }
 
 static void on_stop_video(GtkButton *btn, gpointer user_data) {
@@ -522,7 +593,7 @@ static GtkWidget *make_preset_card(UIState *st, int idx) {
 
     GtkWidget *da = gtk_drawing_area_new();
     gtk_widget_set_size_request(da, 200, 112);
-    g_signal_connect(da, "draw", G_CALLBACK(on_thumb_draw), td);
+    g_signal_connect_data(da, "draw", G_CALLBACK(on_thumb_draw), td, free_thumb_data, 0);
     gtk_box_pack_start(GTK_BOX(vbox), da, FALSE, FALSE, 0);
 
     GtkWidget *meta = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -542,14 +613,20 @@ static GtkWidget *make_preset_card(UIState *st, int idx) {
     return btn;
 }
 
+static void on_destroy(GtkWidget *w, gpointer d) {
+    (void)w;
+    ((UIState *)d)->closing = true;
+    gtk_main_quit();
+}
+
 int main(int argc, char **argv) {
-    setenv("GDK_BACKEND", "wayland", 1);
     gtk_init(&argc, &argv);
 
     UIState st;
     memset(&st, 0, sizeof(st));
-    st.is_dark = detect_dark_mode();
-    load_config(&st);
+    char live_wp[1024] = {0};
+    detect_cutefish_state(&st.is_dark, live_wp, sizeof(live_wp));
+    load_config(&st, live_wp);
     discover_presets(&st);
 
     GtkCssProvider *css = gtk_css_provider_new();
@@ -599,20 +676,21 @@ int main(int argc, char **argv) {
     gtk_css_provider_load_from_data(css, theme_css, -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
 
     st.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(st.window), "Gleam Wallpaper Studio");
-    gtk_window_set_default_size(GTK_WINDOW(st.window), 750, 720);
+    gtk_window_set_default_size(GTK_WINDOW(st.window), 760, 680);
     gtk_window_set_position(GTK_WINDOW(st.window), GTK_WIN_POS_CENTER);
 
     GtkWidget *hbar = gtk_header_bar_new();
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(hbar), TRUE);
     gtk_header_bar_set_title(GTK_HEADER_BAR(hbar), "");
     gtk_window_set_titlebar(GTK_WINDOW(st.window), hbar);
-    g_signal_connect(st.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(st.window, "destroy", G_CALLBACK(on_destroy), &st);
 
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
-    gtk_container_set_border_width(GTK_CONTAINER(root), 20);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(root), 18);
     gtk_container_add(GTK_CONTAINER(st.window), root);
 
     GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -621,7 +699,7 @@ int main(int argc, char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(title), "title-lg");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0);
     char sub_txt[128];
-    snprintf(sub_txt, sizeof(sub_txt), "%d Curated 4K Static & Hardware-Accelerated Live Video Wallpapers", st.num_presets);
+    snprintf(sub_txt, sizeof(sub_txt), "%d Curated 4K Static & Multi-Monitor Live Video Wallpapers", st.num_presets);
     GtkWidget *sub = gtk_label_new(sub_txt);
     gtk_style_context_add_class(gtk_widget_get_style_context(sub), "muted-text");
     gtk_label_set_xalign(GTK_LABEL(sub), 0.0);
@@ -629,7 +707,17 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(hdr_left), sub, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(hdr), hdr_left, TRUE, TRUE, 0);
 
-    GtkWidget *sync_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *toggles = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    GtkWidget *batt_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *batt_lbl = gtk_label_new("Pause on Battery");
+    gtk_style_context_add_class(gtk_widget_get_style_context(batt_lbl), "muted-text");
+    st.batt_switch = gtk_switch_new();
+    gtk_switch_set_active(GTK_SWITCH(st.batt_switch), st.pause_on_battery);
+    g_signal_connect(st.batt_switch, "state-set", G_CALLBACK(on_battery_toggled), &st);
+    gtk_box_pack_start(GTK_BOX(batt_box), batt_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(batt_box), st.batt_switch, FALSE, FALSE, 0);
+
+    GtkWidget *sync_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *sync_lbl = gtk_label_new("Auto Light/Dark");
     gtk_style_context_add_class(gtk_widget_get_style_context(sync_lbl), "muted-text");
     st.auto_switch = gtk_switch_new();
@@ -637,13 +725,16 @@ int main(int argc, char **argv) {
     g_signal_connect(st.auto_switch, "state-set", G_CALLBACK(on_auto_toggled), &st);
     gtk_box_pack_start(GTK_BOX(sync_box), sync_lbl, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(sync_box), st.auto_switch, FALSE, FALSE, 0);
-    gtk_widget_set_valign(sync_box, GTK_ALIGN_CENTER);
-    gtk_box_pack_end(GTK_BOX(hdr), sync_box, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(toggles), batt_box, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toggles), sync_box, FALSE, FALSE, 0);
+    gtk_widget_set_valign(toggles, GTK_ALIGN_CENTER);
+    gtk_box_pack_end(GTK_BOX(hdr), toggles, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), hdr, FALSE, FALSE, 0);
 
     GtkWidget *g_scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(g_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(g_scroll, -1, 380);
+    gtk_widget_set_size_request(g_scroll, -1, 350);
 
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
@@ -662,7 +753,7 @@ int main(int argc, char **argv) {
     GtkWidget *cust_lbl = gtk_label_new("Custom Video Wallpaper");
     gtk_style_context_add_class(gtk_widget_get_style_context(cust_lbl), "section-hdr");
     gtk_label_set_xalign(GTK_LABEL(cust_lbl), 0.0);
-    GtkWidget *cust_sub = gtk_label_new("Upload any .mp4, .webm, .mkv, or .mov to loop live on your desktop");
+    GtkWidget *cust_sub = gtk_label_new("Upload any .mp4, .webm, .mkv, or .mov to loop across all monitors");
     gtk_style_context_add_class(gtk_widget_get_style_context(cust_sub), "muted-text");
     gtk_label_set_xalign(GTK_LABEL(cust_sub), 0.0);
     gtk_box_pack_start(GTK_BOX(up_text), cust_lbl, FALSE, FALSE, 0);

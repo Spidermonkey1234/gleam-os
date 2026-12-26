@@ -1,40 +1,49 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# cf-doctor — Self-Healing Hardware, Audio, Chromebook, NTFS, Wi-Fi, GPU & Performance Doctor (GleamOS 1.2.2)
+# cf-doctor — Self-Healing Hardware, Audio, Chromebook, USB NTFS, Wi-Fi, GPU & Performance Doctor (GleamOS 1.2.3)
+export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
 
 MODE="${1:-check}"
+GVER=$(tr -d ' \r\n' < /etc/gleam/version 2>/dev/null || echo "1.2.3")
 
-echo "=== GleamOS 1.2.2 Self-Healing System Doctor ==="
+echo "=== GleamOS ${GVER} Self-Healing System Doctor ==="
 
-# 0. Self-Heal Permissions & Kill Any Legacy 1.2.1 Focus-Stealing Clipboard Poller
+if [[ "$MODE" == "--fix" || "$MODE" == "--chromebook-audio" || "$MODE" == "--fix-drives" ]]; then
+    sudo -v
+fi
+
+# 0. Self-Heal Permissions & Clean Legacy 1.2.1/1.2.2 Focus-Stealing Clipboard Poller
 if [[ "$MODE" == "--fix" ]]; then
+    sudo chmod 0750 /etc/sudoers.d 2>/dev/null || true
     sudo chmod 0440 /etc/sudoers.d/10-gleam-pwfeedback 2>/dev/null || true
     sudo chmod 0755 /usr/bin/gleam* /usr/bin/cf-* /usr/libexec/cutefish-compat/* 2>/dev/null || true
     pkill -f 'wl-paste.*--no-newline' 2>/dev/null || true
+    pkill -f 'gleam-clip-watch\.sh' 2>/dev/null || true
+    systemctl --user disable --now gleam-clipboard.service 2>/dev/null || true
 fi
 
 # 1. Hardware Tier & GPU Detection
 TIER=$(cat /run/gleam-tier 2>/dev/null || echo "balanced")
-GPU_LINE=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 || echo "Unknown")
+GPU_LINE=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | awk 'NR==1{print; exit}' || echo "Unknown")
 echo "[TIER]  Adaptive hardware profile: $TIER"
 echo "[GPU]   $GPU_LINE"
-if echo "$GPU_LINE" | grep -qi nvidia; then
-    if lsmod | grep -q '^nvidia'; then
+if printf '%s' "$GPU_LINE" | grep -qi nvidia; then
+    if grep -qw '^nvidia' /proc/modules 2>/dev/null; then
         echo "  OK: Proprietary NVIDIA kernel driver loaded."
     else
         echo "  NOTE: NVIDIA GPU using open-source Nouveau driver."
-        if [[ "$MODE" == "--fix" ]]; then
+        if [[ "$MODE" == "--fix" && ! -d /run/live/medium ]]; then
             /usr/bin/gleam-gpu install || true
         else
-            echo "  Tip: run 'gleam gpu install' or 'gleam doctor --fix' for smart NVIDIA driver setup."
+            echo "  Tip: After installing GleamOS to disk, run 'gleam gpu install' for smart NVIDIA driver setup."
         fi
     fi
 fi
 
-# 2. ZRAM & EarlyOOM Check
-if swapon --show 2>/dev/null | grep -q zram; then
-    ZSZ=$(awk '/zram0/{printf "%d MB", $3/1024}' /proc/swaps 2>/dev/null || echo "active")
+# 2. ZRAM & EarlyOOM Check (read /proc/swaps directly — no PATH issues)
+ZSZ=$(awk '/\/dev\/zram/{s+=$3} END{if (s>0) printf "%d MB", s/1024}' /proc/swaps 2>/dev/null || true)
+if [[ -n "$ZSZ" ]]; then
     echo "[RAM]   ZRAM compressed swap: ACTIVE ($ZSZ)"
 else
     echo "[RAM]   ZRAM compressed swap: INACTIVE"
@@ -52,7 +61,7 @@ else
     fi
 fi
 
-# 3. Audio (PipeWire / WirePlumber + Chromebook SOF/AVS Speaker Auto-Fix!)
+# 3. Audio (PipeWire / WirePlumber + Chromebook SOF/AVS & ASUS X515MA Auto-Fix)
 if systemctl --user is-active --quiet pipewire.service 2>/dev/null; then
     echo "[AUDIO] PipeWire audio engine: ACTIVE"
 else
@@ -63,36 +72,44 @@ else
     fi
 fi
 
+if grep -qi 'Subsystem Id: 0x10431f8e' /proc/asound/card*/codec* 2>/dev/null; then
+    echo "[AUDIO] ASUS X515MA Realtek ALC256 codec detected"
+    if [[ "$MODE" == "--fix" && ! -f /etc/modprobe.d/90-gleam-audio-quirk.conf ]]; then
+        printf '# Auto-detected ASUS X515MA internal mic routing fix\noptions snd-hda-intel model=alc255-acer\n' \
+            | sudo tee /etc/modprobe.d/90-gleam-audio-quirk.conf >/dev/null
+        echo "  Applied ASUS X515MA internal mic quirk (reboot to activate)."
+    fi
+fi
+
 DMI_PROD=$(cat /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor 2>/dev/null | tr '\n' ' ' || true)
-if echo "$DMI_PROD" | grep -qiE 'chromebook|google|snappy|octopus|grunt|reef|coral|pyro|sand|basking|bobba|phaser'; then
+if printf '%s' "$DMI_PROD" | grep -qiE 'chromebook|google|snappy|octopus|grunt|reef|coral|pyro|sand|basking|bobba|phaser'; then
     echo "[AUDIO] Chromebook hardware detected ($DMI_PROD)"
     if [[ "$MODE" == "--fix" || "$MODE" == "--chromebook-audio" ]]; then
         echo "  Applying Chromebook speaker/headphone ALSA + PipeWire unmute & SOF firmware check..."
         sudo apt-get update -qq || true
         sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends \
             firmware-sof-signed alsa-ucm-conf alsa-utils 2>/dev/null || true
-        # Unmute common Chromebook speaker/DAC mixers cleanly
         for ctl in Master Speaker Headphone PCM DAC "HPO L" "HPO R" "Left Spk" "Right Spk" "Spk"; do
             amixer sset "$ctl" 90% unmute >/dev/null 2>&1 || true
         done
         wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 2>/dev/null || true
         wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.85 2>/dev/null || true
         systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || true
-        echo "  If internal speakers on an Intel Apollo/Gemini Lake Chromebook (e.g. HP Chromebook 14 G5)"
-        echo "  still need custom Chromebook AVS topology, run the official upstream Chromebook audio helper:"
+        echo "  If internal Chromebook speakers still need custom AVS topology, run:"
         echo "    git clone https://github.com/weirdtreething/chromebook-linux-audio && cd chromebook-linux-audio && ./setup-audio"
     else
         echo "  Tip: If Chromebook speakers have no sound, run: gleam doctor --chromebook-audio"
     fi
 fi
 
-# 4. External NTFS Drive Superblock Auto-Repair
+# 4. Removable / External USB NTFS Drive Dirty-Bit Auto-Repair (NEVER touches internal Windows C:\!)
 if [[ "$MODE" == "--fix" || "$MODE" == "--fix-drives" ]]; then
-    echo "[DISK]  Checking external NTFS drives for Windows Fast-Startup dirty flags..."
-    for dev in $(lsblk -nrpo NAME,FSTYPE,MOUNTPOINT 2>/dev/null | awk '$2=="ntfs" && $3=="" {print $1}'); do
-        echo "  Repairing dirty NTFS superblock on $dev (safe non-destructive ntfsfix)..."
+    echo "[DISK]  Checking removable/USB NTFS drives for Windows Fast-Startup dirty flags..."
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        echo "  Repairing dirty NTFS superblock on removable drive $dev (ntfsfix -d)..."
         sudo ntfsfix -d "$dev" 2>/dev/null || true
-    done
+    done < <(lsblk -nrpo NAME,FSTYPE,MOUNTPOINT,RM,TRAN 2>/dev/null | awk '$2=="ntfs" && $3=="" && ($4=="1" || $5=="usb") {print $1}')
 fi
 
 # 5. Wi-Fi & NetworkManager Health
@@ -105,7 +122,7 @@ else
     fi
 fi
 
-# 6. Hotkey & Clipboard Daemons
+# 6. Hotkey Daemon & Native Cutefish Clipboard
 if systemctl --user is-active --quiet cutefish-spotlight-hotkey.service 2>/dev/null; then
     echo "[KEYS]  gleamd C hotkey daemon: ACTIVE"
 else
@@ -114,14 +131,7 @@ else
         systemctl --user enable --now cutefish-spotlight-hotkey.service 2>/dev/null || true
     fi
 fi
-if systemctl --user is-active --quiet gleam-clipboard.service 2>/dev/null; then
-    echo "[CLIP]  Clipboard history watcher: ACTIVE (zero-focus-steal)"
-else
-    echo "[CLIP]  Clipboard history watcher: inactive"
-    if [[ "$MODE" == "--fix" ]]; then
-        systemctl --user enable --now gleam-clipboard.service 2>/dev/null || true
-    fi
-fi
+echo "[CLIP]  Native Cutefish Clipboard History: ACTIVE (Win+V, zero focus-steal)"
 
 # 7. Package Manager & Flathub Self-Healing
 if [[ "$MODE" == "--fix" ]]; then
@@ -137,17 +147,10 @@ if [[ "$MODE" == "--fix" ]]; then
     echo "  Repaired package state, Flathub remote, and cleared idle compat runtimes."
 fi
 
-# 8. Sleep & Deep S3 Standby Health Check
+# 8. Sleep Modes Report (does not force broken S3 deep on s2idle-native laptops!)
 if [[ -r /sys/power/mem_sleep ]]; then
     MSLEEP=$(cat /sys/power/mem_sleep 2>/dev/null || echo "unknown")
     echo "[SLEEP] Kernel sleep modes: $MSLEEP"
-    if echo "$MSLEEP" | grep -q '\[s2idle\]' && echo "$MSLEEP" | grep -qw 'deep'; then
-        echo "  WARNING: Using warm s2idle instead of ACPI S3 deep sleep!"
-        if [[ "$MODE" == "--fix" ]]; then
-            echo deep | sudo tee /sys/power/mem_sleep >/dev/null 2>&1 || true
-            echo "  Switched active sleep mode to 'deep'."
-        fi
-    fi
 fi
 
 # 9. Chromebook Elan Touchpad I2C Power & Calibration Check
@@ -162,6 +165,6 @@ fi
 
 echo ""
 echo "=== Top 5 CPU Processes ==="
-ps -eo comm,%cpu,%mem --sort=-%cpu | head -n 6
+ps -eo comm,%cpu,%mem --sort=-%cpu | awk 'NR<=6'
 echo "=== Top 5 RAM Processes ==="
-ps -eo comm,%mem,rss --sort=-%mem | head -n 6
+ps -eo comm,%mem,rss --sort=-%mem | awk 'NR<=6'

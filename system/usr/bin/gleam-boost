@@ -1,25 +1,43 @@
 #!/usr/bin/env bash
-# GleamOS 1.1 Auto Game Boost (Win+G / gleam boost [on|off|toggle|run <cmd>])
-# Pauses live video wallpaper, switches to zero-overhead Lite compositor, freezes background noise,
-# and wraps games with gamemoderun for maximum FPS.
+# GleamOS 1.2.3 Auto Game Boost (Win+G / gleam boost [on|off|toggle|run <cmd>])
+# Pauses live video wallpaper, switches to zero-overhead Lite compositor, freezes heavy
+# background browsers/IDEs, and restores your exact previous Lite/Glass state on exit.
 set -euo pipefail
 
-STATE="/tmp/gleam-boost-${UID}.active"
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
+
+STATE="${XDG_RUNTIME_DIR:-/tmp}/gleam-boost.active"
+PREV_LITE="${XDG_RUNTIME_DIR:-/tmp}/gleam-boost.was-lite"
 
 boost_on() {
+    if [[ -f "$STATE" ]]; then
+        echo "GleamOS Game Boost: ALREADY ON"
+        return 0
+    fi
+    if /usr/bin/gleam-lite status 2>/dev/null | grep -qi 'ON'; then
+        echo "1" > "$PREV_LITE"
+    else
+        echo "0" > "$PREV_LITE"
+        /usr/bin/gleam-lite on --no-manual --quiet >/dev/null 2>&1 || true
+    fi
     touch "$STATE"
-    /usr/bin/gleam-lite on >/dev/null 2>&1 || true
     /usr/bin/cf-focus freeze >/dev/null 2>&1 || true
-    notify-send --app-name="GleamOS" "Game Boost ON" "Paused live wallpaper, reduced blur, and froze background apps for max FPS." 2>/dev/null || true
+    cf_notify "Game Boost ON" "Paused live wallpaper, reduced blur, and froze background apps for max FPS."
     echo "GleamOS Game Boost: ON"
 }
 
 boost_off() {
-    rm -f "$STATE"
+    [[ -f "$STATE" ]] || { echo "GleamOS Game Boost: OFF"; return 0; }
+    local was_lite="0"
+    [[ -f "$PREV_LITE" ]] && was_lite=$(cat "$PREV_LITE" 2>/dev/null || echo "0")
+    rm -f "$STATE" "$PREV_LITE"
     /usr/bin/cf-focus unfreeze >/dev/null 2>&1 || true
-    /usr/bin/gleam-lite off >/dev/null 2>&1 || true
-    /usr/bin/gleam-wallpaper apply >/dev/null 2>&1 || true
-    notify-send --app-name="GleamOS" "Game Boost OFF" "Restored full Liquid Glass & background apps." 2>/dev/null || true
+    if [[ "$was_lite" != "1" ]]; then
+        /usr/bin/gleam-lite off --no-manual --quiet >/dev/null 2>&1 || true
+    fi
+    cf_notify "Game Boost OFF" "Restored your previous desktop visuals & background apps."
     echo "GleamOS Game Boost: OFF"
 }
 
@@ -43,7 +61,9 @@ case "${1:-toggle}" in
             exit 1
         fi
         boost_on
-        trap 'boost_off' EXIT
+        trap boost_off EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         if command -v gamemoderun >/dev/null 2>&1; then
             gamemoderun "$@"
         else

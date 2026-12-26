@@ -2,12 +2,31 @@
 # Launch a Gleam Web App in standalone frameless Chromium --app mode (0 MB idle RAM)
 set -euo pipefail
 
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
+
 URL="${1:-}"
 SLUG="${2:-webapp}"
+
+# Auto-heal legacy GleamOS 1.2.2 .desktop files that passed (<slug> <url>) in reverse order!
+if [[ ! "$URL" =~ ^https?:// && "$SLUG" =~ ^https?:// ]]; then
+    TMP="$URL"
+    URL="$SLUG"
+    SLUG="$TMP"
+fi
+
 if [[ -z "$URL" ]]; then
     echo "Usage: gleam-webapp-launch <url> [slug]" >&2
     exit 1
 fi
+if ! [[ "$URL" =~ ^https?:// ]]; then
+    URL="https://${URL}"
+fi
+
+# Strictly sanitize SLUG to prevent directory traversal
+SLUG=$(printf '%s' "$SLUG" | tr -cd 'A-Za-z0-9._-')
+[[ -n "$SLUG" && "$SLUG" != "." && "$SLUG" != ".." ]] || SLUG="webapp"
 
 PROFILE_DIR="${HOME}/.local/share/gleam-webapps/${SLUG}"
 mkdir -p "$PROFILE_DIR"
@@ -32,5 +51,10 @@ FLAGS=(
     "--no-first-run"
     "--disable-features=Translate"
 )
+
+# On legacy Tesla / pre-2013 GPUs, honor software compositing flag for Web Apps too
+if [[ -f /run/gleam-legacy-gpu || -f /run/gleam-tesla-gpu ]]; then
+    FLAGS+=("--disable-gpu" "--disable-gpu-compositing")
+fi
 
 exec "$BROWSER" "${FLAGS[@]}"

@@ -1,34 +1,40 @@
 CC ?= gcc
-CFLAGS ?= -O2 -Wall -Wextra
+CFLAGS ?= -O2 -Wall -Wextra -Werror=implicit-function-declaration
 GTK_CFLAGS := $(shell pkg-config --cflags gtk+-3.0)
 GTK_LIBS := $(shell pkg-config --libs gtk+-3.0)
+GIO_CFLAGS := $(shell pkg-config --cflags gio-2.0)
+GIO_LIBS := $(shell pkg-config --libs gio-2.0)
 
-BINARIES := gleamd gleam-clip-ui gleam-webapps-ui gleam-welcome-ui gleam-bench-ui gleam-update-ui gleam-wallpaper-ui
+BINARIES := gleamd gleam-glass-ui gleam-store-ui gleam-update-ui gleam-webapps-ui \
+            gleam-boot-ui gleam-bench-ui gleam-welcome-ui
 
 .PHONY: all clean
 
 all: $(BINARIES)
 
 gleamd: gleamd.c
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -o $@ $< $(GIO_CFLAGS) $(GIO_LIBS)
 
-gleam-clip-ui: gleam-clip-ui.c
+gleam-glass-ui: gleam-glass-ui.c
+	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS) -lm
+
+gleam-store-ui: gleam-store-ui.c
+	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS)
+
+gleam-update-ui: gleam-update-ui.c
 	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS)
 
 gleam-webapps-ui: gleam-webapps-ui.c
 	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS)
 
-gleam-welcome-ui: gleam-welcome-ui.c
+gleam-boot-ui: gleam-boot-ui.c
 	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS)
 
 gleam-bench-ui: gleam-bench-ui.c
 	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS) -lm
 
-gleam-update-ui: gleam-update-ui.c
+gleam-welcome-ui: gleam-welcome-ui.c
 	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS)
-
-gleam-wallpaper-ui: gleam-wallpaper-ui.c
-	$(CC) $(CFLAGS) -o $@ $< $(GTK_CFLAGS) $(GTK_LIBS) -lm
 
 clean:
 	rm -f $(BINARIES)

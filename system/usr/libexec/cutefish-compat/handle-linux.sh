@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# GleamOS 1.2.2 — Native Linux App Handler (.AppImage, .flatpakref, appstream://, .deb, .rpm, .jar, .sh)
+# GleamOS 1.2.3 — Native Linux App Handler (.AppImage, .flatpakref, appstream://, .deb, .rpm, .jar, .sh)
 
 # shellcheck source=/usr/libexec/cutefish-compat/common.sh
 source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
 
 setup_linux() {
     if command -v flatpak >/dev/null 2>&1; then
@@ -21,7 +22,7 @@ setup_distrobox() {
         set -euo pipefail
         echo "Installing Podman and Distrobox for Fedora/Arch/Ubuntu app support..."
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends podman distrobox
+        sudo apt-get install -y -o Dpkg::Options::="--force-confold" --no-install-recommends podman distrobox
         echo ""
         echo "Distrobox is ready! Example:"
         echo "  distrobox create --name fedora --image fedora:latest"
@@ -32,30 +33,37 @@ setup_distrobox() {
 
 pin_appimage() {
     local src="$1"
-    local base
-    base=$(basename "$src")
-    local name="${base%.*}"
-    local app_dir="$HOME/Applications"
+    local base name slug app_dir dst esc_dst desktop_file
+    base=$(basename -- "$src")
+    name="${base%.*}"
+    slug=$(printf '%s' "${name,,}" | tr -cs 'a-z0-9._-' '-' | sed 's/^-//; s/-$//')
+    [[ -n "$slug" ]] || slug="app"
+    app_dir="$HOME/Applications"
     mkdir -p "$app_dir"
-    local dst="$app_dir/$base"
+    dst="$app_dir/$base"
     if [[ "$(realpath "$src")" != "$(realpath -m "$dst")" ]]; then
-        cp -n "$src" "$dst" 2>/dev/null || true
+        cp -u "$src" "$dst" 2>/dev/null || true
     fi
     chmod +x "$dst" 2>/dev/null || true
 
-    local desktop_file="$CF_APP_DIR/appimage-${name,,}.desktop"
-    if [[ ! -f "$desktop_file" ]]; then
-        cat > "$desktop_file" <<EOF
+    # Escape Freedesktop Exec= double-quoted specials (\, ", `, $, %)
+    esc_dst="${dst//\\/\\\\}"
+    esc_dst="${esc_dst//\"/\\\"}"
+    esc_dst="${esc_dst//\`/\\\`}"
+    esc_dst="${esc_dst//\$/\\\$}"
+    esc_dst="${esc_dst//%/%%}"
+
+    desktop_file="$CF_APP_DIR/appimage-${slug}.desktop"
+    cat > "$desktop_file" <<EOF
 [Desktop Entry]
 Type=Application
 Name=${name}
-Exec="${dst}" %U
+Exec=/usr/bin/cf-compat run "${esc_dst}" %u
 Icon=application-x-executable
 Categories=Utility;
 Terminal=false
 EOF
-        update-desktop-database "$CF_APP_DIR" 2>/dev/null || true
-    fi
+    update-desktop-database "$CF_APP_DIR" 2>/dev/null || true
 }
 
 if [[ "${1:-}" == "--setup" ]]; then
@@ -68,28 +76,50 @@ if [[ "${1:-}" == "--setup-distrobox" ]]; then
     exit 0
 fi
 
-TARGET="$1"
-shift
-if [[ "$TARGET" == file://* ]]; then
-    TARGET=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(urllib.parse.urlparse(sys.argv[1]).path))' "$TARGET" 2>/dev/null || echo "${TARGET#file://}")
+if [[ $# -lt 1 || -z "${1:-}" ]]; then
+    echo "Usage: $0 [--setup | --setup-distrobox | <target>]" >&2
+    exit 1
 fi
+
+TARGET=$(cf_decode_uri "$1")
+shift
 LOWER="${TARGET,,}"
 
 case "$LOWER" in
     *.appimage)
-        chmod +x "$TARGET" 2>/dev/null || true
-        pin_appimage "$TARGET" || true
+        if [[ ! -f "$TARGET" ]]; then
+            cf_notify "AppImage Error" "File not found: $(basename -- "$TARGET")"
+            exit 1
+        fi
+        ABS_TARGET=$(realpath "$TARGET")
+        chmod +x "$ABS_TARGET" 2>/dev/null || true
+        pin_appimage "$ABS_TARGET" || true
         if [[ -e /dev/fuse ]]; then
-            "$TARGET" "$@" || exec "$TARGET" --appimage-extract-and-run "$@"
+            # Only fallback to --appimage-extract-and-run if FUSE fails immediately (<3s)!
+            start_ts=$(date +%s)
+            err_log=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/gleam-appimage.XXXXXX")
+            set +e
+            "$ABS_TARGET" "$@" 2>"$err_log"
+            rc=$?
+            set -e
+            elapsed=$(( $(date +%s) - start_ts ))
+            if [[ "$rc" -ne 0 && "$elapsed" -lt 3 ]] && grep -qiE 'fuse|dlopen|libfuse|mount' "$err_log" 2>/dev/null; then
+                rm -f "$err_log"
+                exec "$ABS_TARGET" --appimage-extract-and-run "$@"
+            fi
+            rm -f "$err_log"
+            exit "$rc"
         else
-            exec "$TARGET" --appimage-extract-and-run "$@"
+            exec "$ABS_TARGET" --appimage-extract-and-run "$@"
         fi
         ;;
     appstream:*)
-        APP_ID="${TARGET#appstream://}"
-        APP_ID="${APP_ID#appstream:}"
-        APP_ID="${APP_ID#/}"
-        APP_ID="${APP_ID%/}"
+        # Case-insensitive strip of appstream:// or appstream:
+        APP_ID=$(printf '%s' "$TARGET" | sed -E 's/^[Aa][Pp][Pp][Ss][Tt][Rr][Ee][Aa][Mm]:(\/\/)?//; s|^/||; s|/$||')
+        if ! [[ "$APP_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            cf_notify "Invalid App ID" "Refused invalid appstream identifier."
+            exit 1
+        fi
         flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
         cf_run_in_terminal "Install from Gleam Store: ${APP_ID}" bash -c '
             set -euo pipefail
@@ -102,9 +132,9 @@ case "$LOWER" in
         ;;
     *.flatpakref|*.flatpak)
         flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
-        cf_run_in_terminal "Install Flatpak App: $(basename "$TARGET")" bash -c '
+        cf_run_in_terminal "Install Flatpak App: $(basename -- "$TARGET")" bash -c '
             set -euo pipefail
-            echo "Installing $(basename "$1")..."
+            echo "Installing $(basename -- "$1")..."
             flatpak install --user -y "$1"
             update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
             echo ""
@@ -112,9 +142,9 @@ case "$LOWER" in
         ' _ "$(realpath "$TARGET")"
         ;;
     *.deb)
-        cf_run_in_terminal "Install Debian Package: $(basename "$TARGET")" bash -c '
+        cf_run_in_terminal "Install Debian Package: $(basename -- "$TARGET")" bash -c '
             set -euo pipefail
-            echo "Installing $(basename "$1")..."
+            echo "Installing $(basename -- "$1")..."
             echo "Note: Your login password will display as **** when typing."
             sudo apt-get update -qq || true
             sudo apt-get install -y "$1"
@@ -126,13 +156,16 @@ case "$LOWER" in
         if command -v distrobox >/dev/null 2>&1; then
             cf_run_in_terminal "Install RPM via Distrobox" bash -c '
                 set -euo pipefail
-                distrobox list | grep -q fedora || distrobox create --yes --name fedora --image fedora:latest
+                distrobox list 2>/dev/null | grep -qw fedora || distrobox create --yes --name fedora --image fedora:latest
                 distrobox enter fedora -- sudo dnf install -y "$1"
+                echo ""
+                echo "Installed inside Fedora Distrobox! To add an icon to GleamOS Launchpad, run:"
+                echo "  distrobox enter fedora -- distrobox-export --app <app-name>"
             ' _ "$(realpath "$TARGET")"
         else
-            cf_run_in_terminal "Extract RPM Package: $(basename "$TARGET")" bash -c '
+            cf_run_in_terminal "Extract RPM Package: $(basename -- "$TARGET")" bash -c '
                 set -euo pipefail
-                out_dir="$HOME/Downloads/$(basename "$1" .rpm)-extracted"
+                out_dir="$HOME/Downloads/$(basename -- "$1" .rpm)-extracted"
                 mkdir -p "$out_dir"
                 (cd "$out_dir" && rpm2cpio "$1" | cpio -idmv)
                 echo ""
@@ -143,21 +176,26 @@ case "$LOWER" in
         fi
         ;;
     *.sh|*.run|*.bin)
-        chmod +x "$TARGET" 2>/dev/null || true
-        cf_run_in_terminal "Run Installer / Script: $(basename "$TARGET")" "$TARGET" "$@"
+        ABS_TARGET=$(realpath "$TARGET")
+        chmod +x "$ABS_TARGET" 2>/dev/null || true
+        cf_run_in_terminal "Run Installer / Script: $(basename -- "$ABS_TARGET")" bash -c '
+            cd "$(dirname "$1")"
+            exec "$@"
+        ' _ "$ABS_TARGET" "$@"
         ;;
     *.jar)
+        ABS_TARGET=$(realpath "$TARGET")
         if command -v java >/dev/null 2>&1; then
-            exec java -jar "$TARGET" "$@"
+            exec java -jar "$ABS_TARGET" "$@"
         else
-            cf_run_in_terminal "Install Java Runtime & Launch $(basename "$TARGET")" bash -c '
+            cf_run_in_terminal "Install Java Runtime & Launch $(basename -- "$ABS_TARGET")" bash -c '
                 set -euo pipefail
                 echo "Installing Java Runtime (default-jre)..."
                 sudo apt-get update -qq
                 sudo apt-get install -y --no-install-recommends default-jre
-                echo "Launching $(basename "$1")..."
+                echo "Launching $(basename -- "$1")..."
                 exec java -jar "$1"
-            ' _ "$(realpath "$TARGET")"
+            ' _ "$ABS_TARGET"
         fi
         ;;
     *)

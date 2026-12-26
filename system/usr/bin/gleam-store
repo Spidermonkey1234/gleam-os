@@ -1,35 +1,12 @@
 #!/usr/bin/env bash
-# GleamOS 1.2.2 — Native GTK3 Gleam Store Launcher & Backend
-# Never opens a broken Chromium wrapper or "Open With: No applications" modal!
+# GleamOS 1.2.3 — Native GTK3 Gleam Store Launcher & Backend
+# Fixes: Issue #17.1 (swapped webapp URL/slug args), system+user Flatpak uninstall (Indria),
+#        graceful Wayland/XWayland env, zero startup remote-add delay.
 set -euo pipefail
 
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
 source /usr/libexec/cutefish-compat/common.sh
-
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
-
-# Auto-detect genuine Wayland display socket with graceful XWayland fallback
-if [[ -z "${WAYLAND_DISPLAY:-}" || ! "${WAYLAND_DISPLAY}" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
-    WAYLAND_DISPLAY=""
-    for sock in "$XDG_RUNTIME_DIR"/cutefish-[0-9]* "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
-        base="$(basename "$sock")"
-        if [[ -S "$sock" && "$base" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
-            WAYLAND_DISPLAY="$base"
-            break
-        fi
-    done
-    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
-fi
-if [[ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]]; then
-    export GDK_BACKEND=wayland
-else
-    unset GDK_BACKEND || true
-fi
-
-# Ensure Flathub user remote is configured for 1-click installs
-if command -v flatpak >/dev/null 2>&1; then
-    flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
-fi
+cf_init_wayland_env
 
 cmd="${1:-ui}"
 case "$cmd" in
@@ -54,24 +31,33 @@ case "$cmd" in
                 ' _ "$id" "$name"
                 ;;
             webapp)
+                slug=$(printf '%s' "$id" | tr -cd 'A-Za-z0-9._-')
+                [[ -n "$slug" ]] || slug="webapp"
+                clean_name=$(printf '%s' "$name" | tr -d '\r\n')
+                clean_url=$(printf '%s' "$url" | tr -d '\r\n')
+                esc_url="${clean_url//\\/\\\\}"
+                esc_url="${esc_url//\"/\\\"}"
+                esc_url="${esc_url//%/%%}"
                 mkdir -p "$CF_APP_DIR"
-                cat > "$CF_APP_DIR/gleam-webapp-${id}.desktop" <<EOF
+                cat > "$CF_APP_DIR/gleam-webapp-${slug}.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=${name}
-Comment=${name} Web App
-Exec=/usr/bin/gleam-webapp-launch ${id} ${url}
+Name=${clean_name}
+Comment=${clean_name} Web App
+Exec=/usr/bin/gleam-webapp-launch "${esc_url}" "${slug}"
 Icon=applications-internet
+StartupWMClass=gleam-webapp-${slug}
 Categories=Network;WebBrowser;
 Terminal=false
 EOF
                 update-desktop-database "$CF_APP_DIR" 2>/dev/null || true
-                cf_notify "Web App Installed" "${name} added to Spotlight & Launcher (0 MB idle)."
+                cf_notify "Web App Installed" "${clean_name} added to Spotlight & Launcher (0 MB idle)."
                 ;;
             compat)
                 case "$url" in
                     windows)       exec /usr/bin/cf-compat enable windows ;;
                     android-gapps) exec /usr/bin/cf-compat enable android-gapps ;;
+                    android-arm)   exec /usr/bin/cf-compat enable android-arm ;;
                     android)       exec /usr/bin/cf-compat enable android ;;
                     macos)         exec /usr/bin/cf-compat enable macos ;;
                     gpu)           cf_run_in_terminal "GleamOS GPU Driver Manager" /usr/bin/gleam-gpu install ;;
@@ -85,7 +71,8 @@ EOF
                 cf_run_in_terminal "Gleam Store — Installing ${name}" bash -c '
                     set -euo pipefail
                     sudo apt-get update
-                    sudo apt-get install -y "$1"
+                    sudo apt-get install -y -o Dpkg::Options::="--force-confold" "$1"
+                    sudo update-desktop-database /usr/share/applications 2>/dev/null || true
                 ' _ "$id"
                 ;;
         esac
@@ -96,7 +83,8 @@ EOF
         url="${4:-}"
         case "$kind" in
             flatpak) nohup flatpak run "$id" >/dev/null 2>&1 </dev/null & ;;
-            webapp)  nohup /usr/bin/gleam-webapp-launch "$id" "$url" >/dev/null 2>&1 </dev/null & ;;
+            webapp)  nohup /usr/bin/gleam-webapp-launch "$url" "$id" >/dev/null 2>&1 </dev/null & ;;
+            apt)     nohup "$id" >/dev/null 2>&1 </dev/null & ;;
         esac
         ;;
     uninstall)
@@ -107,19 +95,33 @@ EOF
             flatpak)
                 cf_run_in_terminal "Gleam Store — Removing ${name}" bash -c '
                     set -euo pipefail
-                    flatpak uninstall --user -y "$1"
+                    if flatpak info --user "$1" >/dev/null 2>&1; then
+                        flatpak uninstall --user -y "$1"
+                    elif flatpak info --system "$1" >/dev/null 2>&1; then
+                        sudo flatpak uninstall --system -y "$1"
+                    else
+                        flatpak uninstall -y "$1" || sudo flatpak uninstall --system -y "$1"
+                    fi
                     update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+                    sudo update-desktop-database /usr/share/applications 2>/dev/null || true
                 ' _ "$id"
                 ;;
             webapp)
-                rm -f "$CF_APP_DIR/gleam-webapp-${id}.desktop"
+                slug=$(printf '%s' "$id" | tr -cd 'A-Za-z0-9._-')
+                rm -f "$CF_APP_DIR/gleam-webapp-${slug}.desktop"
                 update-desktop-database "$CF_APP_DIR" 2>/dev/null || true
                 cf_notify "Removed" "${name} web app removed."
+                ;;
+            apt)
+                cf_run_in_terminal "Gleam Store — Removing ${name}" bash -c '
+                    set -euo pipefail
+                    sudo apt-get remove -y "$1"
+                    sudo update-desktop-database /usr/share/applications 2>/dev/null || true
+                ' _ "$id"
                 ;;
         esac
         ;;
     *)
-        # Invoked with a local file (.deb, .flatpakref, .AppImage) or appstream:// URI
         exec /usr/bin/cf-compat run "$@"
         ;;
 esac

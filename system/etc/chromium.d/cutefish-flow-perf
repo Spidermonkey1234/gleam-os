@@ -1,15 +1,22 @@
-# GleamOS 1.2.2 — Adaptive Chromium / Chrome / Electron GPU Flags
-# Fixes grey menus & black windows on NVIDIA Nouveau / Pascal GPUs and Virtual Machines
-# while keeping full hardware video decode + GPU rasterization on Intel & AMD Mesa GPUs.
-if [ -f /run/gleam-vm ]; then
+# GleamOS 1.2.3 — Stable Adaptive Chromium / Chrome / Electron GPU Flags
+# Fixes white blank Google Sign-In pages on Intel HD 5500 (removed broken zero-copy/VaapiIgnoreDriverChecks!)
+# and fixes Chromium freezes on legacy NVIDIA Tesla (8600M GT / nv50) & Nouveau without crippling Optimus iGPUs!
+if [ -f /run/gleam-legacy-gpu ]; then
+    # Legacy NVIDIA Tesla/Fermi (nv50/GeForce 8600M GT) & pre-2010 GPUs: full software GL prevents PFIFO freeze!
+    export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --disable-gpu --disable-gpu-compositing"
+elif [ -f /run/gleam-vm ]; then
     export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --disable-gpu-sandbox"
-elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
-    if lsmod 2>/dev/null | grep -qw '^nvidia'; then
-        export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --enable-features=VaapiVideoDecoder"
+elif command -v lspci >/dev/null 2>&1 && lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qi nvidia; then
+    if grep -qw '^nvidia' /proc/modules 2>/dev/null; then
+        export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto"
+    elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -qiE 'intel|amd|radeon'; then
+        # Hybrid Optimus laptop (Intel/AMD iGPU drives display cleanly while dGPU is idle)
+        export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto"
     else
-        # Safe software compositing on open-source Nouveau (prevents grey menus/icons on GTX 10xx/9xx!)
+        # Desktop/single-GPU NVIDIA running open-source Nouveau: safe software compositing prevents grey menus
         export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --disable-gpu-compositing"
     fi
 else
-    export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto --enable-gpu-rasterization --enable-zero-copy --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks"
+    # Clean Intel / AMD Wayland acceleration without broken zero-copy OAuth blank-screen flags
+    export CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --ozone-platform-hint=auto"
 fi

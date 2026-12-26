@@ -1,0 +1,3 @@
+# GleamOS 1.2.3 — Secure seat-scoped keyboard access for gleamd (no world-readable 0644!)
+# Priority 65 runs before 70-uaccess.rules so active desktop sessions gain seat-revoked uaccess cleanly.
+SUBSYSTEM=="input", KERNEL=="event*", GROUP="input", MODE="0660", TAG+="uaccess"

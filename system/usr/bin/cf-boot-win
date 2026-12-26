@@ -3,24 +3,53 @@ set -euo pipefail
 
 # cf-boot-win — One-shot reboot into Windows (UEFI efibootmgr OR BIOS grub-reboot),
 # automatically returning to GleamOS on the next reboot.
+export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
+
+run_root() {
+    if (( EUID == 0 )); then
+        "$@"
+    elif [[ -t 0 ]]; then
+        sudo "$@"
+    else
+        pkexec "$@"
+    fi
+}
 
 if command -v efibootmgr >/dev/null 2>&1 && [[ -d /sys/firmware/efi ]]; then
-    WIN_ENTRY=$(efibootmgr 2>/dev/null | grep -i "Windows Boot Manager" | head -n 1 | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/' || true)
+    WIN_ENTRY=$(efibootmgr 2>/dev/null | awk '
+        BEGIN { IGNORECASE = 1 }
+        /Windows Boot Manager/ {
+            if (match($0, /^Boot([0-9A-Fa-f]{4})/, m)) { print m[1]; exit }
+        }' || true)
     if [[ -n "$WIN_ENTRY" ]]; then
         echo "Found Windows Boot Manager at Boot${WIN_ENTRY}."
         echo "Setting one-time BootNext=${WIN_ENTRY} and rebooting into Windows..."
-        sudo efibootmgr -n "$WIN_ENTRY"
-        exec sudo systemctl reboot
+        run_root efibootmgr -n "$WIN_ENTRY"
+        exec run_root systemctl reboot
     fi
 fi
 
-# Fallback: GRUB menuentry match (works on both BIOS/MBR and UEFI dual-boot systems)
+# Fallback: GRUB menuentry match (works on both BIOS/MBR and UEFI dual-boot systems, single or double quotes)
 if command -v grub-reboot >/dev/null 2>&1 && [[ -r /boot/grub/grub.cfg ]]; then
-    GRUB_WIN=$(awk -F"'" '/^menuentry / && tolower($2) ~ /windows/ {print $2; exit}' /boot/grub/grub.cfg || true)
+    GRUB_WIN=$(awk '
+        BEGIN { IGNORECASE = 1 }
+        /^menuentry[[:space:]]+/ {
+            line = $0
+            sub(/^menuentry[[:space:]]+/, "", line)
+            q = substr(line, 1, 1)
+            if (q == "\x27" || q == "\"") {
+                rest = substr(line, 2)
+                idx = index(rest, q)
+                if (idx > 1) {
+                    title = substr(rest, 1, idx - 1)
+                    if (title ~ /windows/) { print title; exit }
+                }
+            }
+        }' /boot/grub/grub.cfg || true)
     if [[ -n "$GRUB_WIN" ]]; then
         echo "Found Windows GRUB entry: ${GRUB_WIN}"
-        sudo grub-reboot "$GRUB_WIN"
-        exec sudo systemctl reboot
+        run_root grub-reboot "$GRUB_WIN"
+        exec run_root systemctl reboot
     fi
 fi
 

@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
-# GleamOS 1.2.2 — Lite / Max-FPS Efficiency Mode Toggle
-# Usage: gleam-lite [on|off|toggle|status]
-# Cuts GPU blur/transparency & pauses live video wallpaper for old PCs, battery life, or max FPS gaming.
-# Turning Lite Mode OFF automatically restores the user's saved static or live video wallpaper!
+# GleamOS 1.2.3 — Lite / Max-FPS Efficiency Mode Toggle
+# Usage: gleam-lite [on|off|toggle|status] [--no-manual] [--quiet]
 set -euo pipefail
 
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
+
+CMD="${1:-toggle}"
+shift || true
+
+NO_MANUAL=0
+QUIET=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-manual) NO_MANUAL=1 ;;
+        --quiet|-q)  QUIET=1 ;;
+    esac
+done
 
 is_lite() {
     gdbus call --session --dest org.cutefish.Services \
@@ -17,28 +28,32 @@ is_lite() {
 
 set_lite() {
     local enable="$1"
-    mkdir -p "${HOME}/.config/gleam"
-    touch "${HOME}/.config/gleam/manual-glass"
-    if [ "$enable" = "true" ]; then
-        pkill -f '[/]usr/libexec/cutefish-compat/gleam-wallpaper-daemon' 2>/dev/null || true
+    if [[ "$NO_MANUAL" == "0" ]]; then
+        mkdir -p "${HOME}/.config/gleam"
+        touch "${HOME}/.config/gleam/manual-glass"
+    fi
+    if [[ "$enable" == "true" ]]; then
+        /usr/bin/gleam-wallpaper stop-daemon >/dev/null 2>&1 || true
         gdbus call --session --dest org.cutefish.Services \
             --object-path /org/cutefish/Services/Appearance \
             --method org.cutefish.Services.Appearance.setReduceTransparency true >/dev/null 2>&1 || true
-        notify-send --app-name="GleamOS" "Lite Mode Enabled" "Reduced blur & paused live wallpaper for maximum speed and battery life." 2>/dev/null || true
+        if [[ "$QUIET" == "0" ]]; then
+            cf_notify "Lite Mode Enabled" "Reduced blur & paused live wallpaper for maximum speed and battery life."
+        fi
         echo "GleamOS Lite Mode: ON (maximum speed & battery efficiency)"
     else
         gdbus call --session --dest org.cutefish.Services \
             --object-path /org/cutefish/Services/Appearance \
             --method org.cutefish.Services.Appearance.setReduceTransparency false >/dev/null 2>&1 || true
-        # Automatically restore saved live/static wallpaper when exiting Lite Mode!
         /usr/bin/gleam-wallpaper apply >/dev/null 2>&1 || true
-        notify-send --app-name="GleamOS" "Full Liquid Glass Restored" "Visual effects and your saved wallpaper have been restored." 2>/dev/null || true
+        if [[ "$QUIET" == "0" ]]; then
+            cf_notify "Full Liquid Glass Restored" "Visual effects and your saved wallpaper have been restored."
+        fi
         echo "GleamOS Lite Mode: OFF (full liquid glass)"
     fi
 }
 
-cmd="${1:-toggle}"
-case "$cmd" in
+case "$CMD" in
     on|enable|1)   set_lite true ;;
     off|disable|0) set_lite false ;;
     toggle)
@@ -48,7 +63,7 @@ case "$cmd" in
         if is_lite; then echo "Lite Mode: ON"; else echo "Lite Mode: OFF"; fi
         ;;
     *)
-        echo "Usage: gleam-lite [on|off|toggle|status]"
+        echo "Usage: gleam-lite [on|off|toggle|status] [--no-manual] [--quiet]" >&2
         exit 1
         ;;
 esac

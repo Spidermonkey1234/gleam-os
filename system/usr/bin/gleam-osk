@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
-# GleamOS 1.2.2 — Native Wayland + XWayland Touch On-Screen Keyboard Toggle
+# GleamOS 1.2.3 — Native Wayland + XWayland Touch On-Screen Keyboard Toggle
 set -u
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
-    for sock in "$XDG_RUNTIME_DIR"/cutefish-[0-9]* "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
-        base="$(basename "$sock")"
-        if [[ -S "$sock" && "$base" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
-            export WAYLAND_DISPLAY="$base"
-            break
-        fi
-    done
-fi
+
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
+
 if pgrep -u "$UID" -x wvkbd-mobintl >/dev/null 2>&1; then
     pkill -u "$UID" -x wvkbd-mobintl 2>/dev/null || true
     exit 0
@@ -19,8 +14,20 @@ if pgrep -u "$UID" -x onboard >/dev/null 2>&1; then
     pkill -u "$UID" -x onboard 2>/dev/null || true
     exit 0
 fi
-if command -v wvkbd-mobintl >/dev/null 2>&1; then
-    exec wvkbd-mobintl -L 260 --bg 181e2c --fg 263046 --fg-sp 1d2638 --text ffffff --text-sp 7dd3fc
+
+if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wvkbd-mobintl >/dev/null 2>&1; then
+    start_ts=$(date +%s)
+    wvkbd-mobintl -L 260 --bg 181e2c --fg 263046 --fg-sp 1d2638 --text ffffff --text-sp 7dd3fc >/dev/null 2>&1
+    rc=$?
+    elapsed=$(( $(date +%s) - start_ts ))
+    # If wvkbd exits immediately (compositor lacks virtual-keyboard protocol), fall back to onboard
+    if [[ "$rc" -ne 0 && "$elapsed" -lt 2 ]] && command -v onboard >/dev/null 2>&1; then
+        exec onboard
+    fi
+    exit "$rc"
 elif command -v onboard >/dev/null 2>&1; then
     exec onboard
+else
+    cf_notify "On-Screen Keyboard" "Install wvkbd or onboard: sudo apt install wvkbd"
+    exit 1
 fi

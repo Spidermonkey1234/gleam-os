@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# gleam-wine-sandbox — GleamOS 1.2.0 Windows App Folder Sandbox
+# gleam-wine-sandbox — GleamOS 1.2.3 Windows App Folder Sandbox (fail-closed)
 # Restricts Wine Windows (.exe / .msi) apps to standard user folders only
 # (Desktop, Documents, Downloads, Pictures, Music, Videos) instead of exposing
 # the entire Linux root filesystem (Z:\).
@@ -14,10 +14,28 @@ mkdir -p "$CFG_DIR"
 
 get_mode() {
     if [[ -f "$CFG_FILE" ]]; then
-        awk -F= '/^SANDBOX=/{print $2; exit}' "$CFG_FILE" 2>/dev/null || echo "1"
+        local val
+        val=$(awk -F= '/^(SANDBOX|WINE_SANDBOX)=/{gsub(/[[:space:]"\x27]/, "", $2); print $2; exit}' "$CFG_FILE" 2>/dev/null || true)
+        case "${val,,}" in
+            0|false|off|disabled) echo "0" ;;
+            *)                    echo "1" ;;
+        esac
     else
         echo "1"
     fi
+}
+
+resolve_user_dir() {
+    local xdg_key="$1"
+    local fallback="$2"
+    local dir=""
+    if command -v xdg-user-dir >/dev/null 2>&1; then
+        dir=$(xdg-user-dir "$xdg_key" 2>/dev/null || true)
+    fi
+    if [[ -z "$dir" || "$dir" == "$HOME" ]]; then
+        dir="$HOME/$fallback"
+    fi
+    printf '%s' "$dir"
 }
 
 apply_sandbox() {
@@ -25,20 +43,33 @@ apply_sandbox() {
     mode=$(get_mode)
     [[ -d "$WINEPREFIX/dosdevices" ]] || return 0
 
-    local udir="$WINEPREFIX/drive_c/users/${USER:-$(id -un)}"
+    local uname udir
+    uname="${USER:-$(id -un)}"
+    udir="$WINEPREFIX/drive_c/users/${uname}"
     mkdir -p "$udir" 2>/dev/null || true
+
+    # Always remove any stale temporary Y:\ drive symlink
+    rm -f "$WINEPREFIX/dosdevices/y:" 2>/dev/null || true
 
     if [[ "$mode" == "1" ]]; then
         # Block access to Linux root (/) via Z:
         rm -f "$WINEPREFIX/dosdevices/z:" 2>/dev/null || true
-        # Ensure ONLY the 6 standard user folders are linked inside the Wine user profile
+        declare -A MAP=(
+            [Desktop]=DESKTOP
+            [Documents]=DOCUMENTS
+            [Downloads]=DOWNLOAD
+            [Pictures]=PICTURES
+            [Music]=MUSIC
+            [Videos]=VIDEOS
+        )
         for folder in Desktop Documents Downloads Pictures Music Videos; do
-            local host_dir="$HOME/$folder"
-            local wine_dir="$udir/$folder"
+            local host_dir wine_dir
+            host_dir=$(resolve_user_dir "${MAP[$folder]}" "$folder")
+            wine_dir="$udir/$folder"
             mkdir -p "$host_dir" 2>/dev/null || true
             if [[ -L "$wine_dir" ]]; then
                 ln -sfn "$host_dir" "$wine_dir" 2>/dev/null || true
-            elif [[ -d "$wine_dir" ]] && [[ -z "$(ls -A "$wine_dir" 2>/dev/null)" ]]; then
+            elif [[ -d "$wine_dir" && -z "$(ls -A "$wine_dir" 2>/dev/null)" ]]; then
                 rmdir "$wine_dir" 2>/dev/null && ln -s "$host_dir" "$wine_dir" 2>/dev/null || true
             elif [[ ! -e "$wine_dir" ]]; then
                 ln -s "$host_dir" "$wine_dir" 2>/dev/null || true

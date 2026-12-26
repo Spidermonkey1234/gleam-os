@@ -1,22 +1,27 @@
 /*
- * gleam-webapps-ui.c
- * Native Web Apps Studio for GleamOS 1.1.
- * Turns any website into a standalone desktop app on the Dock & Spotlight at 0 MB idle RAM.
- * - 8 one-click popular presets (ChatGPT, YouTube, Spotify, Netflix, Google Docs, Discord, WhatsApp, Xbox Cloud)
- * - Custom Name + URL creator with automatic favicon download
- * - Manage & uninstall existing Web Apps cleanly
+ * gleam-webapps-ui.c — GleamOS 1.2.3 Native Web Apps Studio
+ * Security & Reliability Fixes in 1.2.3:
+ *   - Eliminates OS command injection (SEC-3): launches .desktop files via GDesktopAppInfo (ZERO system()!)
+ *   - Writes valid Freedesktop Desktop Entry Spec Exec= (double-quoted + %% escaped, NEVER single quotes!)
+ *   - Strips \r/\n from Name & URL (prevents .desktop key injection)
+ *   - Async direct origin favicon fetch (ZERO 5s UI freeze & ZERO Google tracking telemetry!)
+ *   - Non-ASCII hash suffix prevents slug collisions; cleans up icon on removal
+ *   - Removes forced GDK_BACKEND=wayland & uses in-process GDBus dark mode
  */
 
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <gio/gdesktopappinfo.h>
+#include <gio/gio.h>
 #include <gtk/gtk.h>
 
 typedef struct {
@@ -27,14 +32,14 @@ typedef struct {
 } WebPreset;
 
 static const WebPreset g_presets[] = {
-    { "ChatGPT",     "chatgpt",     "https://chatgpt.com",             "AI Assistant" },
-    { "YouTube",     "youtube",     "https://www.youtube.com",         "Videos & Music" },
-    { "Spotify",     "spotify",     "https://open.spotify.com",        "Music Streaming" },
-    { "Discord",     "discord",     "https://discord.com/app",         "Chat & Voice" },
-    { "Netflix",     "netflix",     "https://www.netflix.com",         "Movies & Shows" },
-    { "Google Docs", "google-docs", "https://docs.google.com",         "Documents" },
-    { "WhatsApp",    "whatsapp",    "https://web.whatsapp.com",        "Messaging" },
-    { "Xbox Cloud",  "xbox-cloud",  "https://www.xbox.com/play",       "Cloud Gaming" },
+    { "ChatGPT",     "chatgpt",     "https://chatgpt.com",       "AI Assistant" },
+    { "YouTube",     "youtube",     "https://www.youtube.com",   "Videos & Music" },
+    { "Spotify",     "spotify",     "https://open.spotify.com",  "Music Streaming" },
+    { "Discord",     "discord",     "https://discord.com/app",   "Chat & Voice" },
+    { "Netflix",     "netflix",     "https://www.netflix.com",   "Movies & Shows" },
+    { "Google Docs", "google-docs", "https://docs.google.com",   "Documents" },
+    { "WhatsApp",    "whatsapp",    "https://web.whatsapp.com",  "Messaging" },
+    { "Xbox Cloud",  "xbox-cloud",  "https://www.xbox.com/play", "Cloud Gaming" },
 };
 #define NUM_PRESETS ((int)(sizeof(g_presets) / sizeof(g_presets[0])))
 
@@ -49,21 +54,39 @@ typedef struct {
 } WebAppsUI;
 
 static bool detect_dark_mode(void) {
-    FILE *p = popen("gdbus call --session --dest org.cutefish.Services "
-                    "--object-path /org/cutefish/Services/Appearance "
-                    "--method org.freedesktop.DBus.Properties.Get "
-                    "org.cutefish.Services.Appearance isDarkMode 2>/dev/null", "r");
-    if (!p) return false;
-    char buf[128] = {0};
-    if (fgets(buf, sizeof(buf), p)) {
-        pclose(p);
-        return strstr(buf, "true") != NULL;
+    bool dark = false;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (bus) {
+        GVariant *res = g_dbus_connection_call_sync(
+            bus, "org.cutefish.Services", "/org/cutefish/Services/Appearance",
+            "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "org.cutefish.Services.Appearance", "isDarkMode"),
+            G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 300, NULL, NULL);
+        if (res) {
+            GVariant *inner = NULL;
+            g_variant_get(res, "(v)", &inner);
+            if (inner) {
+                if (g_variant_is_of_type(inner, G_VARIANT_TYPE_BOOLEAN))
+                    dark = g_variant_get_boolean(inner);
+                g_variant_unref(inner);
+            }
+            g_variant_unref(res);
+        }
+        g_object_unref(bus);
     }
-    pclose(p);
-    return false;
+    return dark;
 }
 
-static void make_slug(const char *name, char *out, size_t sz) {
+static uint32_t fnv1a_32(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void make_slug(const char *name, const char *url, char *out, size_t sz) {
     size_t j = 0;
     bool last_dash = true;
     for (size_t i = 0; name[i] && j + 1 < sz; i++) {
@@ -77,8 +100,44 @@ static void make_slug(const char *name, char *out, size_t sz) {
         }
     }
     while (j > 0 && out[j - 1] == '-') j--;
-    if (j == 0) snprintf(out, sz, "webapp");
-    else out[j] = '\0';
+    if (j == 0) {
+        snprintf(out, sz, "webapp-%06x", fnv1a_32(url ? url : name) & 0xffffffu);
+    } else {
+        out[j] = '\0';
+    }
+}
+
+static void sanitize_single_line(const char *in, char *out, size_t sz) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 1 < sz; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '\r' || c == '\n' || c < 0x20) continue;
+        out[j++] = (char)c;
+    }
+    out[j] = '\0';
+}
+
+/* Escape argument per Freedesktop Desktop Entry Spec Exec= inside double quotes */
+static char *desktop_exec_quote(const char *arg) {
+    GString *s = g_string_new("\"");
+    for (const char *p = arg; *p; p++) {
+        if (*p == '"' || *p == '`' || *p == '$' || *p == '\\') {
+            g_string_append_c(s, '\\');
+            g_string_append_c(s, *p);
+        } else if (*p == '%') {
+            g_string_append(s, "%%");
+        } else {
+            g_string_append_c(s, *p);
+        }
+    }
+    g_string_append_c(s, '"');
+    return g_string_free(s, FALSE);
+}
+
+static void run_update_desktop_db_async(const char *app_dir) {
+    char *argv[] = { "update-desktop-database", (char *)app_dir, NULL };
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                  NULL, NULL, NULL, NULL);
 }
 
 static bool is_preset_installed(const char *slug) {
@@ -89,99 +148,135 @@ static bool is_preset_installed(const char *slug) {
     return access(path, F_OK) == 0;
 }
 
-static void install_webapp(WebAppsUI *ui, const char *name, const char *raw_url, const char *forced_slug) {
-    if (!name || !name[0] || !raw_url || !raw_url[0]) {
+typedef struct {
+    char *icon_path;
+    char *desktop_path;
+    char *app_dir;
+} FaviconCtx;
+
+static void on_favicon_fetched(GObject *src, GAsyncResult *res, gpointer user_data) {
+    FaviconCtx *ctx = (FaviconCtx *)user_data;
+    GSubprocess *proc = G_SUBPROCESS(src);
+    gboolean ok = g_subprocess_wait_check_finish(proc, res, NULL);
+    g_object_unref(proc);
+
+    struct stat st;
+    if (ok && stat(ctx->icon_path, &st) == 0 && st.st_size > 100) {
+        GKeyFile *kf = g_key_file_new();
+        if (g_key_file_load_from_file(kf, ctx->desktop_path, G_KEY_FILE_KEEP_COMMENTS, NULL)) {
+            g_key_file_set_string(kf, "Desktop Entry", "Icon", ctx->icon_path);
+            g_key_file_save_to_file(kf, ctx->desktop_path, NULL);
+            run_update_desktop_db_async(ctx->app_dir);
+        }
+        g_key_file_free(kf);
+    } else {
+        unlink(ctx->icon_path);
+    }
+
+    g_free(ctx->icon_path);
+    g_free(ctx->desktop_path);
+    g_free(ctx->app_dir);
+    g_free(ctx);
+}
+
+static void fetch_origin_favicon_async(const char *url, const char *icon_path,
+                                       const char *desktop_path, const char *app_dir) {
+    /* Extract scheme://host[:port] directly from site — zero third-party telemetry! */
+    const char *scheme_end = strstr(url, "://");
+    if (!scheme_end) return;
+    const char *host_start = scheme_end + 3;
+    const char *slash = strchr(host_start, '/');
+    size_t origin_len = slash ? (size_t)(slash - url) : strlen(url);
+    if (origin_len == 0 || origin_len > 300) return;
+
+    char origin[320];
+    memcpy(origin, url, origin_len);
+    origin[origin_len] = '\0';
+    char fav_url[360];
+    snprintf(fav_url, sizeof(fav_url), "%s/favicon.ico", origin);
+
+    const char *argv[] = {
+        "curl", "-fsSL", "--connect-timeout", "3", "--max-time", "5",
+        fav_url, "-o", icon_path, NULL
+    };
+    GSubprocess *proc = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
+    if (!proc) return;
+    FaviconCtx *ctx = g_new0(FaviconCtx, 1);
+    ctx->icon_path = g_strdup(icon_path);
+    ctx->desktop_path = g_strdup(desktop_path);
+    ctx->app_dir = g_strdup(app_dir);
+    g_subprocess_wait_check_async(proc, NULL, on_favicon_fetched, ctx);
+}
+
+static void install_webapp(WebAppsUI *ui, const char *raw_name, const char *raw_url, const char *forced_slug) {
+    if (!raw_name || !raw_name[0] || !raw_url || !raw_url[0]) {
         gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Please enter both an app name and a website URL.");
         return;
     }
-    char url[1024];
-    if (strncmp(raw_url, "http://", 7) == 0 || strncmp(raw_url, "https://", 8) == 0) {
-        snprintf(url, sizeof(url), "%s", raw_url);
+
+    char name[160], clean_url[1024], url[1088];
+    sanitize_single_line(raw_name, name, sizeof(name));
+    sanitize_single_line(raw_url, clean_url, sizeof(clean_url));
+    if (!name[0] || !clean_url[0]) {
+        gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Invalid app name or URL.");
+        return;
+    }
+
+    if (strncmp(clean_url, "http://", 7) == 0 || strncmp(clean_url, "https://", 8) == 0) {
+        snprintf(url, sizeof(url), "%s", clean_url);
     } else {
-        snprintf(url, sizeof(url), "https://%s", raw_url);
+        snprintf(url, sizeof(url), "https://%s", clean_url);
     }
 
     char slug[96];
     if (forced_slug && forced_slug[0]) snprintf(slug, sizeof(slug), "%s", forced_slug);
-    else make_slug(name, slug, sizeof(slug));
+    else make_slug(name, url, slug, sizeof(slug));
 
     const char *home = getenv("HOME");
     if (!home) return;
 
-    char app_dir[512], icon_dir[512];
-    snprintf(app_dir, sizeof(app_dir), "%s/.local/share/applications", home);
-    snprintf(icon_dir, sizeof(icon_dir), "%s/.local/share/icons/gleam-webapps", home);
+    char *app_dir = g_build_filename(home, ".local", "share", "applications", NULL);
+    char *icon_dir = g_build_filename(home, ".local", "share", "icons", "gleam-webapps", NULL);
     g_mkdir_with_parents(app_dir, 0755);
     g_mkdir_with_parents(icon_dir, 0755);
 
-    /* Extract domain for favicon fetch (best-effort async-safe quick curl) */
-    char domain[256] = {0};
-    const char *host = strstr(url, "://");
-    host = host ? host + 3 : url;
-    size_t di = 0;
-    while (host[di] && host[di] != '/' && host[di] != ':' && di + 1 < sizeof(domain)) {
-        domain[di] = host[di];
-        di++;
-    }
-    domain[di] = '\0';
+    char *icon_path = g_strdup_printf("%s/%s.ico", icon_dir, slug);
+    char *desktop_path = g_strdup_printf("%s/gleam-webapp-%s.desktop", app_dir, slug);
 
-    char icon_path[640];
-    snprintf(icon_path, sizeof(icon_path), "%s/%s.png", icon_dir, slug);
-    if (domain[0]) {
-        char *qd = g_shell_quote(domain);
-        char *qi = g_shell_quote(icon_path);
-        char fetch_cmd[1536];
-        snprintf(fetch_cmd, sizeof(fetch_cmd),
-                 "curl -fsSL --connect-timeout 3 --max-time 5 "
-                 "'https://www.google.com/s2/favicons?sz=128&domain='\"%s\" -o %s 2>/dev/null || rm -f %s",
-                 domain, qi, qi);
-        /* Avoid unescaped domain injection by sanitizing domain chars */
-        bool safe_dom = true;
-        for (size_t i = 0; domain[i]; i++) {
-            unsigned char c = (unsigned char)domain[i];
-            if (!(isalnum(c) || c == '.' || c == '-')) { safe_dom = false; break; }
-        }
-        if (safe_dom) {
-            int r = system(fetch_cmd); (void)r;
-        }
-        g_free(qd);
-        g_free(qi);
-    }
-
-    struct stat st;
-    const char *icon_val = (stat(icon_path, &st) == 0 && st.st_size > 120) ? icon_path : "applications-internet";
-
-    char desktop_path[640];
-    snprintf(desktop_path, sizeof(desktop_path), "%s/gleam-webapp-%s.desktop", app_dir, slug);
     FILE *f = fopen(desktop_path, "w");
     if (!f) {
         gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Could not write launcher file.");
+        g_free(app_dir); g_free(icon_dir); g_free(icon_path); g_free(desktop_path);
         return;
     }
-    char *qurl = g_shell_quote(url);
+    char *qurl = desktop_exec_quote(url);
     fprintf(f,
             "[Desktop Entry]\n"
             "Type=Application\n"
             "Name=%s\n"
             "Comment=%s (Gleam Web App)\n"
             "Exec=/usr/bin/gleam-webapp-launch %s %s\n"
-            "Icon=%s\n"
+            "Icon=applications-internet\n"
             "Terminal=false\n"
             "Categories=Network;WebBrowser;\n"
             "StartupWMClass=gleam-webapp-%s\n"
             "StartupNotify=true\n",
-            name, url, qurl, slug, icon_val, slug);
+            name, url, qurl, slug, slug);
     fclose(f);
     g_free(qurl);
     chmod(desktop_path, 0755);
 
-    char upd[768];
-    snprintf(upd, sizeof(upd), "update-desktop-database '%s' >/dev/null 2>&1 &", app_dir);
-    int r = system(upd); (void)r;
+    run_update_desktop_db_async(app_dir);
+    fetch_origin_favicon_async(url, icon_path, desktop_path, app_dir);
 
     char msg[256];
     snprintf(msg, sizeof(msg), "Added \"%s\" to Spotlight & Launcher (0 MB idle RAM).", name);
     gtk_label_set_text(GTK_LABEL(ui->status_lbl), msg);
+
+    g_free(app_dir);
+    g_free(icon_dir);
+    g_free(icon_path);
+    g_free(desktop_path);
 }
 
 static void refresh_ui(WebAppsUI *ui);
@@ -191,12 +286,8 @@ static void on_preset_clicked(GtkButton *btn, gpointer user_data) {
     int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "preset-idx"));
     if (idx < 0 || idx >= NUM_PRESETS) return;
     if (is_preset_installed(g_presets[idx].slug)) {
-        char cmd[1024];
-        char *qu = g_shell_quote(g_presets[idx].url);
-        snprintf(cmd, sizeof(cmd), "/usr/bin/gleam-webapp-launch %s %s >/dev/null 2>&1 &",
-                 qu, g_presets[idx].slug);
-        int r = system(cmd); (void)r;
-        g_free(qu);
+        char *argv[] = { "/usr/bin/gleam-webapp-launch", (char *)g_presets[idx].url, (char *)g_presets[idx].slug, NULL };
+        g_spawn_async(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL);
         return;
     }
     install_webapp(ui, g_presets[idx].name, g_presets[idx].url, g_presets[idx].slug);
@@ -214,36 +305,39 @@ static void on_custom_add(GtkButton *btn, gpointer user_data) {
     refresh_ui(ui);
 }
 
+/* Safe launch via GDesktopAppInfo — ZERO shell / OS command injection! */
 static void on_launch_installed(GtkButton *btn, gpointer user_data) {
     (void)user_data;
     const char *path = (const char *)g_object_get_data(G_OBJECT(btn), "desktop-path");
     if (!path) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    char line[1024];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "Exec=", 5) == 0) {
-            size_t l = strlen(line);
-            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
-            char cmd[1200];
-            snprintf(cmd, sizeof(cmd), "%s >/dev/null 2>&1 &", line + 5);
-            int r = system(cmd); (void)r;
-            break;
-        }
-    }
-    fclose(f);
+    GDesktopAppInfo *info = g_desktop_app_info_new_from_filename(path);
+    if (!info) return;
+    GdkDisplay *disp = gdk_display_get_default();
+    GdkAppLaunchContext *ctx = disp ? gdk_display_get_app_launch_context(disp) : NULL;
+    g_app_info_launch(G_APP_INFO(info), NULL, ctx ? G_APP_LAUNCH_CONTEXT(ctx) : NULL, NULL);
+    if (ctx) g_object_unref(ctx);
+    g_object_unref(info);
 }
 
 static void on_remove_installed(GtkButton *btn, gpointer user_data) {
     WebAppsUI *ui = (WebAppsUI *)user_data;
     const char *path = (const char *)g_object_get_data(G_OBJECT(btn), "desktop-path");
+    const char *slug = (const char *)g_object_get_data(G_OBJECT(btn), "webapp-slug");
     if (!path) return;
     unlink(path);
     const char *home = getenv("HOME");
     if (home) {
-        char upd[768];
-        snprintf(upd, sizeof(upd), "update-desktop-database '%s/.local/share/applications' >/dev/null 2>&1 &", home);
-        int r = system(upd); (void)r;
+        if (slug && *slug) {
+            char *ico1 = g_strdup_printf("%s/.local/share/icons/gleam-webapps/%s.ico", home, slug);
+            char *ico2 = g_strdup_printf("%s/.local/share/icons/gleam-webapps/%s.png", home, slug);
+            unlink(ico1);
+            unlink(ico2);
+            g_free(ico1);
+            g_free(ico2);
+        }
+        char *app_dir = g_build_filename(home, ".local", "share", "applications", NULL);
+        run_update_desktop_db_async(app_dir);
+        g_free(app_dir);
     }
     gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Removed web app.");
     refresh_ui(ui);
@@ -270,32 +364,30 @@ static void refresh_ui(WebAppsUI *ui) {
 
     const char *home = getenv("HOME");
     if (!home) return;
-    char dir_path[512];
-    snprintf(dir_path, sizeof(dir_path), "%s/.local/share/applications", home);
+    char *dir_path = g_build_filename(home, ".local", "share", "applications", NULL);
     DIR *d = opendir(dir_path);
     int count = 0;
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
             if (strncmp(ent->d_name, "gleam-webapp-", 13) != 0) continue;
-            if (!strstr(ent->d_name, ".desktop")) continue;
-            char full[1024];
-            snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+            const char *ext = strstr(ent->d_name, ".desktop");
+            if (!ext || strcmp(ext, ".desktop") != 0) continue;
+
+            char *full = g_build_filename(dir_path, ent->d_name, NULL);
+            size_t slen = (size_t)(ext - (ent->d_name + 13));
+            char slug[96] = {0};
+            if (slen >= sizeof(slug)) slen = sizeof(slug) - 1;
+            memcpy(slug, ent->d_name + 13, slen);
 
             char title[128] = "Web App";
-            FILE *f = fopen(full, "r");
-            if (f) {
-                char line[512];
-                while (fgets(line, sizeof(line), f)) {
-                    if (strncmp(line, "Name=", 5) == 0) {
-                        size_t l = strlen(line);
-                        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
-                        snprintf(title, sizeof(title), "%s", line + 5);
-                        break;
-                    }
-                }
-                fclose(f);
+            GKeyFile *kf = g_key_file_new();
+            if (g_key_file_load_from_file(kf, full, G_KEY_FILE_NONE, NULL)) {
+                char *n = g_key_file_get_string(kf, "Desktop Entry", "Name", NULL);
+                if (n && *n) snprintf(title, sizeof(title), "%s", n);
+                g_free(n);
             }
+            g_key_file_free(kf);
 
             count++;
             GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -314,7 +406,8 @@ static void refresh_ui(WebAppsUI *ui) {
 
             GtkWidget *rem_b = gtk_button_new_with_label("Remove");
             gtk_style_context_add_class(gtk_widget_get_style_context(rem_b), "ghost-btn-sm");
-            g_object_set_data_full(G_OBJECT(rem_b), "desktop-path", g_strdup(full), g_free);
+            g_object_set_data_full(G_OBJECT(rem_b), "desktop-path", full, g_free);
+            g_object_set_data_full(G_OBJECT(rem_b), "webapp-slug", g_strdup(slug), g_free);
             g_signal_connect(rem_b, "clicked", G_CALLBACK(on_remove_installed), ui);
             gtk_box_pack_end(GTK_BOX(row), rem_b, FALSE, FALSE, 0);
 
@@ -322,6 +415,7 @@ static void refresh_ui(WebAppsUI *ui) {
         }
         closedir(d);
     }
+    g_free(dir_path);
 
     if (count == 0) {
         GtkWidget *empty = gtk_label_new("No web apps added yet — click any preset above or add your own site.");
@@ -333,7 +427,6 @@ static void refresh_ui(WebAppsUI *ui) {
 }
 
 int main(int argc, char **argv) {
-    setenv("GDK_BACKEND", "wayland", 1);
     gtk_init(&argc, &argv);
 
     WebAppsUI ui;
@@ -383,6 +476,7 @@ int main(int argc, char **argv) {
     gtk_css_provider_load_from_data(css, theme_css, -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
 
     ui.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(ui.window), "Gleam Web Apps");
@@ -401,7 +495,7 @@ int main(int argc, char **argv) {
     GtkWidget *title = gtk_label_new("Gleam Web Apps");
     gtk_style_context_add_class(gtk_widget_get_style_context(title), "title-lg");
     gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    GtkWidget *sub = gtk_label_new("Turn any site into a standalone Dock & Spotlight app — 0 MB idle RAM, no Electron bloat");
+    GtkWidget *sub = gtk_label_new("Turn any site into a standalone Dock & Spotlight app — 0 MB idle RAM, 0 telemetry");
     gtk_style_context_add_class(gtk_widget_get_style_context(sub), "muted-text");
     gtk_label_set_xalign(GTK_LABEL(sub), 0.0);
     gtk_box_pack_start(GTK_BOX(root), title, FALSE, FALSE, 0);
@@ -446,7 +540,6 @@ int main(int argc, char **argv) {
     }
     gtk_box_pack_start(GTK_BOX(root), grid, FALSE, FALSE, 0);
 
-    /* Custom Web App Creator */
     GtkWidget *cbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(cbox), "custom-box");
     GtkWidget *chdr = gtk_label_new("Create Custom Web App");

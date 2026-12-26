@@ -1,50 +1,83 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# gleam-gpu — GleamOS 1.2.2 Smart Generation-Aware GPU Driver Manager
+# gleam-gpu — GleamOS 1.2.3 Smart Generation-Aware GPU Driver Manager
 # - Intel & AMD GPUs: Mesa 25 + Vulkan + VA-API active out of the box
-# - NVIDIA RTX 20/30/40/50 & GTX 16xx: proprietary/open nvidia-driver + Wayland modeset
-# - NVIDIA GTX 9xx / 10xx (Pascal/Maxwell, e.g. GTX 1050 Ti / 1070 / 980): explicitly
-#   selects proprietary nvidia-kernel-dkms (avoids open-kernel regression on Pascal!)
-# - Legacy NVIDIA Tesla/Fermi (GT 9500, GeForce 8/9/200/400/500): keeps safe Nouveau + Lite Mode
+# - NVIDIA RTX 20/30/40/50 & GTX 16xx: official nvidia-driver + Wayland DRM modeset
+# - NVIDIA Maxwell / Pascal (GTX 745/750/9xx/10xx, GT 1030, 840M/920M/940MX, MX1xx–MX5xx):
+#   explicitly selects proprietary nvidia-kernel-dkms (avoids open-kernel regression!)
+# - Legacy NVIDIA Tesla / Fermi / Kepler (GeForce 6/7/8/9/200/300/400/500/600/7xx non-Maxwell):
+#   keeps safe open-source Nouveau + Lite Mode (modern 550+ dropped these cards)
+# - Detects Secure Boot via mokutil and guides MOK key enrollment so boots never black-screen!
 
+export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
+GVER=$(tr -d ' \r\n' < /etc/gleam/version 2>/dev/null || echo "1.2.3")
 GPU_INFO=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' || echo "Unknown GPU")
-echo "=== GleamOS 1.2.2 Smart GPU Driver Manager ==="
+
+echo "=== GleamOS ${GVER} Smart GPU Driver Manager ==="
 echo "Detected GPU(s):"
-echo "$GPU_INFO" | sed 's/^/  /'
+printf '%s\n' "$GPU_INFO" | sed 's/^/  /'
 echo ""
 
-if echo "$GPU_INFO" | grep -qi "nvidia"; then
-    if lsmod 2>/dev/null | grep -qw '^nvidia'; then
+if printf '%s' "$GPU_INFO" | grep -qi "nvidia"; then
+    if grep -qw '^nvidia' /proc/modules 2>/dev/null; then
         echo "Status: Proprietary NVIDIA kernel driver is ACTIVE."
         nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || true
         exit 0
     fi
 
-    # Detect legacy Tesla/Fermi cards unsupported by modern NVIDIA driver branches
-    if echo "$GPU_INFO" | grep -qiE 'GeForce [6789][0-9]{3}|GT ?[123456][0-9]{2}\b|G96|G98|GT21[568]|GF10|GF11|NVS [23]100|Quadro FX'; then
-        echo "Status: Legacy NVIDIA GPU detected (Tesla/Fermi architecture)."
-        echo "Modern NVIDIA 550+ drivers dropped support for this card; keeping safe open-source"
-        echo "Nouveau driver + GleamOS Lite Mode (prevents black screens and DKMS build errors)."
+    # Detect legacy Tesla, Fermi & Kepler GPUs dropped by NVIDIA 550+ drivers
+    # (carefully excluding Maxwell GTX 745/750/750 Ti and mobile 830M/840M/920M/930M/940M/940MX)
+    if printf '%s' "$GPU_INFO" | grep -qiE \
+        'GeForce [6789][0-9]{3}\b|GT ?[123456][0-9]{2}\b|GT ?7[1234]0\b|GTS [245][0-9]{2}\b|GTX [2456][0-9]{2}\b|GTX 7(60|70|80)\b|GTX TITAN\b|G8[46]|G9[2468]|GT21[568]|GF10|GF11|GK10|GK11|GK20|NVS [23]100|NVS 510|Quadro FX|Quadro K[0-9]{3,4}'; then
+        echo "Status: Legacy NVIDIA GPU detected (Tesla / Fermi / Kepler architecture)."
+        echo "Modern Debian 13 NVIDIA 550+ drivers dropped support for this card."
+        echo "Keeping the safe open-source Nouveau driver + GleamOS Lite Mode (prevents black screens)."
         exit 0
     fi
 
     echo "Status: Running open-source Nouveau/NVK driver."
     if [[ "${1:-}" == "--install" || "${1:-}" == "install" ]]; then
+        if [[ -d /run/live/medium ]]; then
+            echo "NOTE: You are running from the Live USB. Install GleamOS to your drive first, then run: gleam gpu install"
+            exit 0
+        fi
+
         echo "Note: Your login password will display as **** when typing."
+        sudo -v
+
+        # Verify contrib & non-free APT components are enabled before requesting nvidia-driver
+        if ! grep -rqE '^[[:space:]]*Components:.*non-free\b|^[[:space:]]*deb .* non-free(\s|$)' \
+            /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+            echo "Enabling Debian contrib & non-free repositories for NVIDIA drivers..."
+            for sf in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+                [[ -f "$sf" ]] || continue
+                if grep -q 'Components:.*main' "$sf" 2>/dev/null; then
+                    sudo sed -i -E 's/^(Components:.*main)([^a-zA-Z0-9_-]|$)/\1 contrib non-free non-free-firmware\2/' "$sf" || true
+                fi
+            done
+        fi
+
         sudo apt-get update
-        # GTX 9xx / 10xx / MX Pascal & Maxwell MUST use proprietary nvidia-kernel-dkms (NOT open kernel)
-        if echo "$GPU_INFO" | grep -qiE 'GTX (745|750|9[0-9]{2}|10[0-9]{2})|GT 1030|MX[12345][0-9]{2}|TITAN X|Pascal|Maxwell'; then
-            echo "Maxwell/Pascal GPU detected (GTX 9xx/10xx/MX) — installing proprietary nvidia-kernel-dkms + nvidia-driver..."
+        KHEADERS="linux-headers-$(uname -r)"
+        if ! apt-cache show "$KHEADERS" >/dev/null 2>&1; then
+            KHEADERS="linux-headers-amd64"
+        fi
+
+        # Maxwell & Pascal GPUs MUST use proprietary nvidia-kernel-dkms (NOT open kernel)
+        if printf '%s' "$GPU_INFO" | grep -qiE \
+            'GTX (745|750|9[0-9]{2}|10[0-9]{2})|GT 1030|GeForce (8[34]0M|9[234]0M|940MX)|MX[12345][0-9]{2}|TITAN X|Pascal|Maxwell'; then
+            echo "Maxwell/Pascal GPU detected — installing proprietary nvidia-kernel-dkms + nvidia-driver..."
             sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
-                linux-headers-amd64 nvidia-kernel-dkms nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree || \
+                "$KHEADERS" nvidia-kernel-dkms nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree || \
             sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
-                linux-headers-amd64 nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
+                "$KHEADERS" nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
         else
             echo "Modern RTX / GTX 16xx GPU detected — installing official NVIDIA driver + Vulkan + Wayland DRM modeset..."
             sudo apt-get install -y -o Dpkg::Options::="--force-confold" \
-                linux-headers-amd64 nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
+                "$KHEADERS" nvidia-driver nvidia-vulkan-icd firmware-misc-nonfree
         fi
+
         sudo mkdir -p /etc/default/grub.d /etc/modprobe.d
         printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT nvidia-drm.modeset=1 nvidia-drm.fbdev=1"\n' \
             | sudo tee /etc/default/grub.d/97-gleam-nvidia.cfg >/dev/null
@@ -53,14 +86,28 @@ if echo "$GPU_INFO" | grep -qi "nvidia"; then
         sudo chmod 0644 /etc/default/grub.d/97-gleam-nvidia.cfg /etc/modprobe.d/97-gleam-nvidia.conf
         sudo update-grub || true
         sudo update-initramfs -u || true
+
+        # Check UEFI Secure Boot and guide DKMS MOK key enrollment so reboot never black-screens!
+        if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'; then
+            echo ""
+            echo "=== IMPORTANT: UEFI Secure Boot is ENABLED ==="
+            if [[ -f /var/lib/dkms/mok.pub ]]; then
+                echo "Enrolling the DKMS Machine Owner Key (MOK) so Secure Boot trusts the NVIDIA driver..."
+                echo "Enter a short one-time password below, then select 'Enroll MOK' on the blue screen after reboot."
+                sudo mokutil --import /var/lib/dkms/mok.pub || true
+            else
+                echo "If the NVIDIA driver does not load after reboot, disable Secure Boot in UEFI BIOS or enroll your DKMS MOK key."
+            fi
+        fi
+
         echo ""
         echo "NVIDIA driver installed! Reboot once to activate full GPU acceleration."
     else
         echo "Tip: For maximum gaming FPS & hardware acceleration, run: gleam gpu install"
     fi
-elif echo "$GPU_INFO" | grep -qiE "amd|ati|radeon"; then
+elif printf '%s' "$GPU_INFO" | grep -qiE "amd|ati|radeon"; then
     echo "Status: AMD Radeon/RADV Vulkan + VA-API hardware acceleration is ACTIVE out of the box."
-elif echo "$GPU_INFO" | grep -qi "intel"; then
+elif printf '%s' "$GPU_INFO" | grep -qi "intel"; then
     echo "Status: Intel Iris/UHD/Arc ANV Vulkan + VA-API hardware acceleration is ACTIVE out of the box."
 else
     echo "Status: Mesa 25 Gallium/llvmpipe graphics active (VM Fast Mode auto-tuned in VMs)."

@@ -1,32 +1,52 @@
 #!/usr/bin/env bash
-# GleamOS 1.1 Smart Screenshot Tool (Win+Shift+S / PrintScreen)
-# Saves to ~/Pictures/Screenshots/GleamShot-<timestamp>.png AND copies image to Wayland clipboard!
+# GleamOS 1.2.3 Smart Screenshot Tool (Win+Shift+S / PrintScreen)
+# Triggers Cutefish's native Wayland screenshot overlay cleanly (zero double-launch on Esc!).
 set -euo pipefail
 
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
 
 DIR="${HOME}/Pictures/Screenshots"
 mkdir -p "$DIR"
-OUT="${DIR}/GleamShot-$(date +%Y%m%d-%H%M%S).png"
 
-if command -v cutefish-screenshot >/dev/null 2>&1; then
-    if [[ "${1:-}" == "--full" ]]; then
-        cutefish-screenshot -f -o "$OUT" 2>/dev/null || cutefish-screenshot -o "$OUT" 2>/dev/null || true
-    else
-        cutefish-screenshot -o "$OUT" 2>/dev/null || true
+if [[ "${1:-}" == "--full" ]]; then
+    if gdbus call --session \
+        --dest org.cutefish.Screenshot \
+        --object-path /Screenshot \
+        --method org.cutefish.Screenshot.takeScreenshot >/dev/null 2>&1; then
+        exit 0
     fi
+    if command -v cutefish-screenshot >/dev/null 2>&1; then
+        OUT="${DIR}/GleamShot-$(date +%Y%m%d-%H%M%S).png"
+        if cutefish-screenshot "$OUT" >/dev/null 2>&1 && [[ -s "$OUT" ]]; then
+            if command -v wl-copy >/dev/null 2>&1; then
+                wl-copy --type image/png < "$OUT" 2>/dev/null || true
+            fi
+            cf_notify "Screenshot Saved & Copied" "Saved to Pictures/Screenshots/$(basename -- "$OUT") and copied to clipboard."
+            echo "$OUT"
+            exit 0
+        fi
+    fi
+    exit 1
 fi
 
-if [[ -s "$OUT" ]]; then
-    if command -v wl-copy >/dev/null 2>&1; then
-        wl-copy --type image/png < "$OUT" 2>/dev/null || true
-    fi
-    notify-send --app-name="GleamOS" "Screenshot Saved & Copied" "Saved to Pictures/Screenshots/$(basename "$OUT") and copied to clipboard." 2>/dev/null || true
-    echo "$OUT"
-else
-    # Fallback: launch interactive Cutefish Screenshot GUI if user cancelled or headless
-    if command -v cutefish-screenshot >/dev/null 2>&1; then
-        exec cutefish-screenshot
+# Interactive capture overlay (region / window / screen with built-in Copy & Save)
+if gdbus call --session \
+    --dest org.cutefish.Screenshot \
+    --object-path /Screenshot \
+    --method org.cutefish.Screenshot.startCaptureMode >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Fallback only if D-Bus screenshot service is unavailable (never re-launches on user Esc!)
+if command -v cutefish-screenshot >/dev/null 2>&1; then
+    OUT="${DIR}/GleamShot-$(date +%Y%m%d-%H%M%S).png"
+    if cutefish-screenshot "$OUT" >/dev/null 2>&1 && [[ -s "$OUT" ]]; then
+        if command -v wl-copy >/dev/null 2>&1; then
+            wl-copy --type image/png < "$OUT" 2>/dev/null || true
+        fi
+        cf_notify "Screenshot Saved & Copied" "Saved to Pictures/Screenshots/$(basename -- "$OUT") and copied to clipboard."
+        echo "$OUT"
     fi
 fi

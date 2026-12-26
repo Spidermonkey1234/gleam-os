@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# cf-spotlight-key — Customize the global hotkey for Cutefish Flow Spotlight Search
+# cf-spotlight-key — Customize the global hotkey for GleamOS Spotlight Search
+
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
 
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cutefish-flow"
 CONF_FILE="$CONF_DIR/spotlight-hotkey.conf"
@@ -19,6 +23,7 @@ EOF
 }
 
 reload_daemon() {
+    pkill -HUP -u "$UID" -x gleamd 2>/dev/null || true
     if systemctl --user is-active --quiet cutefish-spotlight-hotkey.service 2>/dev/null; then
         systemctl --user kill -s HUP cutefish-spotlight-hotkey.service 2>/dev/null \
             || systemctl --user restart cutefish-spotlight-hotkey.service 2>/dev/null || true
@@ -36,19 +41,25 @@ case "${1:-show}" in
         fi
         ;;
     set)
-        if [[ $# -lt 2 ]]; then
+        if [[ $# -lt 2 || -z "${2:-}" ]]; then
             echo "Error: specify a hotkey combo, e.g.: cf-spotlight-key set Super+Space" >&2
             exit 1
         fi
-        echo "$2" > "$CONF_FILE"
+        COMBO=$(printf '%s' "$2" | tr -d ' \t\r\n')
+        if ! [[ "$COMBO" =~ ^[A-Za-z0-9_+]+$ ]]; then
+            echo "Error: invalid hotkey format '$2'. Example: Alt+Space, Super+Space, Ctrl+K, F12" >&2
+            exit 1
+        fi
+        printf '%s\n' "$COMBO" > "$CONF_FILE"
         reload_daemon
-        echo "Spotlight hotkey updated to: $2"
-        notify-send --app-name="Spotlight" "Hotkey Updated" "Press $2 to open Spotlight Search." 2>/dev/null || true
+        echo "Spotlight hotkey updated to: $COMBO"
+        cf_notify "Spotlight Hotkey Updated" "Press $COMBO to open Spotlight Search."
         ;;
     reset)
-        echo "Alt+Space" > "$CONF_FILE"
+        printf 'Alt+Space\n' > "$CONF_FILE"
         reload_daemon
         echo "Spotlight hotkey reset to: Alt+Space"
+        cf_notify "Spotlight Hotkey Reset" "Spotlight hotkey reset to Alt+Space (and Windows key tap)."
         ;;
     *)
         usage

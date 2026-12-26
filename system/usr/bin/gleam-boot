@@ -2,26 +2,8 @@
 set -euo pipefail
 
 # gleam-boot — Launch GleamOS Boot Order & Windows Sandbox UI
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
-
-if [[ -z "${WAYLAND_DISPLAY:-}" || ! "${WAYLAND_DISPLAY}" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
-    WAYLAND_DISPLAY=""
-    for sock in "$XDG_RUNTIME_DIR"/cutefish-[0-9]* "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
-        base="$(basename "$sock")"
-        if [[ -S "$sock" && "$base" =~ ^(cutefish|wayland)-[0-9]+$ ]]; then
-            WAYLAND_DISPLAY="$base"
-            break
-        fi
-    done
-    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-cutefish-0}"
-fi
-
-# Allow graceful fallback to XWayland if Wayland socket isn't reachable
-if [[ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]]; then
-    export GDK_BACKEND=wayland
-else
-    unset GDK_BACKEND || true
-fi
+# shellcheck source=/usr/libexec/cutefish-compat/common.sh
+source /usr/libexec/cutefish-compat/common.sh
+cf_init_wayland_env
 
 exec /usr/libexec/cutefish-compat/gleam-boot-ui "$@"

@@ -1,13 +1,30 @@
+/*
+ * cf-spotlight-ui.c — GleamOS 1.2.3 Native Liquid-Glass Spotlight Search
+ * Fixes in 1.2.3:
+ *   - Pure-C recursive-descent math calculator (0 subprocesses, 0 injection, instant results!)
+ *   - Working clipboard copy via GTK clipboard + direct wl-copy stdin pipe (zero shell!)
+ *   - Removes forced GDK_BACKEND=wayland so XWayland fallback works cleanly
+ *   - Queries org.cutefish.Services.Appearance over in-process GDBus (real Cutefish dark mode & reduceTransparency!)
+ *   - Never calls wl_surface_commit() mid-draw; adds opaque/frosted CSS fallback if blur unavailable or Lite Mode ON
+ *   - Passes GdkAppLaunchContext so launched apps receive Wayland activation focus tokens
+ *   - Guards focus-out against right-click context menu popups and respects IME filter
+ */
+
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <errno.h>
 #include <gdk/gdkkeysyms.h>
 #include <gdk/gdkwayland.h>
 #include <gio/gdesktopappinfo.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
+#include <math.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wayland-client.h>
 
 #include "cutefish-surface-blur-v1-client-protocol.h"
@@ -38,39 +55,65 @@ static GPtrArray *g_all_apps = NULL;
 static GPtrArray *g_current = NULL;
 static int g_last_w = 0;
 static int g_last_h = 0;
+static gboolean g_hints_applied = FALSE;
 static gboolean g_is_dark = FALSE;
+static gboolean g_reduce_trans = FALSE;
+static guint g_focus_out_id = 0;
 
-static gboolean detect_dark_mode(void) {
-    /* 1. Check Cutefish theme config (~/.config/cutefishos/theme.conf) */
+/* Query real Cutefish Appearance properties via in-process GDBus (fast, zero subprocesses) */
+static void detect_appearance(void) {
+    g_is_dark = FALSE;
+    g_reduce_trans = FALSE;
+
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (bus) {
+        GVariant *res = g_dbus_connection_call_sync(
+            bus,
+            "org.cutefish.Services",
+            "/org/cutefish/Services/Appearance",
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            g_variant_new("(s)", "org.cutefish.Services.Appearance"),
+            G_VARIANT_TYPE("(a{sv})"),
+            G_DBUS_CALL_FLAGS_NONE,
+            300,
+            NULL, NULL);
+        if (res) {
+            GVariant *dict = g_variant_get_child_value(res, 0);
+            GVariant *v = g_variant_lookup_value(dict, "isDarkMode", G_VARIANT_TYPE_BOOLEAN);
+            if (v) { g_is_dark = g_variant_get_boolean(v); g_variant_unref(v); }
+            v = g_variant_lookup_value(dict, "reduceTransparency", G_VARIANT_TYPE_BOOLEAN);
+            if (v) { g_reduce_trans = g_variant_get_boolean(v); g_variant_unref(v); }
+            g_variant_unref(dict);
+            g_variant_unref(res);
+            g_object_unref(bus);
+            return;
+        }
+        g_object_unref(bus);
+    }
+
+    /* Fallback: parse real ~/.config/cutefish/services.conf */
     const char *cfg = g_get_user_config_dir();
-    char *cf_theme = g_build_filename(cfg, "cutefishos", "theme.conf", NULL);
-    char *content = NULL;
-    if (g_file_get_contents(cf_theme, &content, NULL, NULL) && content) {
-        gboolean dark = (strstr(content, "darkMode=true") != NULL || strstr(content, "DarkMode=true") != NULL);
-        g_free(content);
-        g_free(cf_theme);
-        return dark;
+    char *cf_path = g_build_filename(cfg, "cutefish", "services.conf", NULL);
+    GKeyFile *kf = g_key_file_new();
+    if (g_key_file_load_from_file(kf, cf_path, G_KEY_FILE_NONE, NULL)) {
+        char *look = g_key_file_get_string(kf, "Appearance", "Look", NULL);
+        if (look) {
+            if (g_ascii_strcasecmp(look, "dark") == 0) g_is_dark = TRUE;
+            g_free(look);
+        }
+        GError *err = NULL;
+        gboolean rt = g_key_file_get_boolean(kf, "Appearance", "ReduceTransparency", &err);
+        if (!err) g_reduce_trans = rt;
+        else g_error_free(err);
     }
-    g_free(cf_theme);
-
-    /* 2. Check freedesktop/GTK color-scheme via gsettings */
-    char *out = NULL;
-    if (g_spawn_command_line_sync("gsettings get org.gnome.desktop.interface color-scheme", &out, NULL, NULL, NULL) && out) {
-        gboolean dark = (strstr(out, "prefer-dark") != NULL);
-        g_free(out);
-        if (dark) return TRUE;
-    }
-
-    /* 3. Fallback: GTK3 settings.ini */
-    gboolean prefer_dark = FALSE;
-    GtkSettings *st = gtk_settings_get_default();
-    if (st) g_object_get(st, "gtk-application-prefer-dark-theme", &prefer_dark, NULL);
-    return prefer_dark;
+    g_key_file_free(kf);
+    g_free(cf_path);
 }
 
 static char *get_recent_path(void) {
     const char *data = g_get_user_data_dir();
-    char *dir = g_build_filename(data, "cutefish-flow", NULL);
+    char *dir = g_build_filename(data, "gleam", NULL);
     g_mkdir_with_parents(dir, 0755);
     char *path = g_build_filename(dir, "spotlight-recent.txt", NULL);
     g_free(dir);
@@ -127,7 +170,8 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
                             const char *interface, uint32_t version) {
     (void)data;
     if (strcmp(interface, cutefish_surface_blur_v1_interface.name) == 0) {
-        g_blur = wl_registry_bind(reg, name, &cutefish_surface_blur_v1_interface, 1);
+        uint32_t v = version > 1 ? 1 : version;
+        g_blur = wl_registry_bind(reg, name, &cutefish_surface_blur_v1_interface, v);
     } else if (strcmp(interface, cutefish_window_hints_v1_interface.name) == 0) {
         uint32_t v = version > 1 ? 1 : version;
         g_hints = wl_registry_bind(reg, name, &cutefish_window_hints_v1_interface, v);
@@ -144,7 +188,7 @@ static const struct wl_registry_listener g_reg_listener = {
 };
 
 static void bind_cutefish_protocols(GdkDisplay *display) {
-    if (!GDK_IS_WAYLAND_DISPLAY(display)) return;
+    if (!display || !GDK_IS_WAYLAND_DISPLAY(display)) return;
     struct wl_display *wl_disp = gdk_wayland_display_get_wl_display(display);
     if (!wl_disp) return;
     struct wl_registry *reg = wl_display_get_registry(wl_disp);
@@ -153,27 +197,29 @@ static void bind_cutefish_protocols(GdkDisplay *display) {
     wl_registry_destroy(reg);
 }
 
+/* Queue Wayland hints/blur state WITHOUT calling wl_surface_commit() mid-GTK draw! */
 static void apply_liquid_glass(GtkWidget *widget, int w, int h) {
     if (w <= 0 || h <= 0) return;
-    if (w == g_last_w && h == g_last_h) return;
     GdkWindow *gdk_win = gtk_widget_get_window(widget);
     if (!gdk_win || !GDK_IS_WAYLAND_WINDOW(gdk_win)) return;
     struct wl_surface *surface = gdk_wayland_window_get_wl_surface(gdk_win);
     if (!surface) return;
 
-    g_last_w = w;
-    g_last_h = h;
-
-    if (g_hints) {
+    if (g_hints && !g_hints_applied) {
         cutefish_window_hints_v1_set_skip_taskbar(g_hints, surface, 1);
         cutefish_window_hints_v1_set_level(g_hints, surface, CUTEFISH_WINDOW_HINTS_V1_LEVEL_ABOVE_DOCK);
         cutefish_window_hints_v1_set_resize_anchor(g_hints, surface, CUTEFISH_WINDOW_HINTS_V1_RESIZE_ANCHOR_CENTER);
+        g_hints_applied = TRUE;
     }
-    if (g_blur) {
+
+    if (w == g_last_w && h == g_last_h) return;
+    g_last_w = w;
+    g_last_h = h;
+
+    if (g_blur && !g_reduce_trans) {
         cutefish_surface_blur_v1_set(g_blur, surface, 0, 0, w, h, SPOTLIGHT_RADIUS);
         cutefish_surface_blur_v1_set_glass(g_blur, surface);
         if (g_is_dark) {
-            /* Smoked Obsidian liquid-glass tint for Dark Mode */
             cutefish_surface_blur_v1_set_glass_tint(
                 g_blur, surface,
                 wl_fixed_from_double(0.08),
@@ -181,7 +227,6 @@ static void apply_liquid_glass(GtkWidget *widget, int w, int h) {
                 wl_fixed_from_double(0.13),
                 wl_fixed_from_double(0.76));
         } else {
-            /* Frosted Pearl liquid-glass tint for Light Mode */
             cutefish_surface_blur_v1_set_glass_tint(
                 g_blur, surface,
                 wl_fixed_from_double(0.96),
@@ -190,26 +235,27 @@ static void apply_liquid_glass(GtkWidget *widget, int w, int h) {
                 wl_fixed_from_double(0.74));
         }
     }
-    wl_surface_commit(surface);
 }
 
 static gboolean on_draw_transparent(GtkWidget *widget, cairo_t *cr, gpointer data) {
+    (void)widget;
     (void)data;
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.0);
     cairo_paint(cr);
     cairo_restore(cr);
-
-    GtkAllocation alloc;
-    gtk_widget_get_allocation(widget, &alloc);
-    apply_liquid_glass(widget, alloc.width, alloc.height);
     return FALSE;
 }
 
 static void on_size_allocate(GtkWidget *widget, GtkAllocation *alloc, gpointer data) {
     (void)data;
     apply_liquid_glass(widget, alloc->width, alloc->height);
+}
+
+static void on_realize(GtkWidget *widget, gpointer data) {
+    (void)data;
+    apply_liquid_glass(widget, SPOTLIGHT_WIDTH, 68);
 }
 
 static void free_item(gpointer ptr) {
@@ -252,45 +298,170 @@ static void load_all_apps(void) {
     g_list_free_full(apps, g_object_unref);
 }
 
+/* Pure-C safe recursive-descent math parser (zero subprocesses, zero shell injection!) */
+typedef struct {
+    const char *p;
+    bool err;
+    int depth;
+} MathParser;
+
+static void mp_skip(MathParser *mp) {
+    while (*mp->p && isspace((unsigned char)*mp->p)) mp->p++;
+}
+
+static double mp_expr(MathParser *mp);
+
+static double mp_atom(MathParser *mp) {
+    mp_skip(mp);
+    if (mp->err || ++mp->depth > 64) { mp->err = true; return 0.0; }
+    double val = 0.0;
+    if (*mp->p == '+') {
+        mp->p++;
+        val = mp_atom(mp);
+    } else if (*mp->p == '-') {
+        mp->p++;
+        val = -mp_atom(mp);
+    } else if (*mp->p == '(') {
+        mp->p++;
+        val = mp_expr(mp);
+        mp_skip(mp);
+        if (*mp->p == ')') mp->p++;
+        else mp->err = true;
+    } else if (isdigit((unsigned char)*mp->p) || *mp->p == '.') {
+        char *end = NULL;
+        errno = 0;
+        val = strtod(mp->p, &end);
+        if (end == mp->p || errno == ERANGE || !isfinite(val)) {
+            mp->err = true;
+        } else {
+            mp->p = end;
+        }
+    } else {
+        mp->err = true;
+    }
+    mp->depth--;
+    return val;
+}
+
+static double mp_power(MathParser *mp) {
+    double base = mp_atom(mp);
+    mp_skip(mp);
+    if (!mp->err && *mp->p == '^') {
+        mp->p++;
+        double exp = mp_power(mp);
+        base = pow(base, exp);
+        if (!isfinite(base)) mp->err = true;
+    }
+    return base;
+}
+
+static double mp_term(MathParser *mp) {
+    double val = mp_power(mp);
+    while (!mp->err) {
+        mp_skip(mp);
+        char op = *mp->p;
+        if (op == '*' || op == '/' || op == '%') {
+            mp->p++;
+            double rhs = mp_power(mp);
+            if (op == '*') val *= rhs;
+            else if (op == '/') {
+                if (rhs == 0.0) { mp->err = true; return 0.0; }
+                val /= rhs;
+            } else {
+                if (rhs == 0.0) { mp->err = true; return 0.0; }
+                val = fmod(val, rhs);
+            }
+            if (!isfinite(val)) mp->err = true;
+        } else {
+            break;
+        }
+    }
+    return val;
+}
+
+static double mp_expr(MathParser *mp) {
+    double val = mp_term(mp);
+    while (!mp->err) {
+        mp_skip(mp);
+        char op = *mp->p;
+        if (op == '+' || op == '-') {
+            mp->p++;
+            double rhs = mp_term(mp);
+            val = (op == '+') ? (val + rhs) : (val - rhs);
+            if (!isfinite(val)) mp->err = true;
+        } else {
+            break;
+        }
+    }
+    return val;
+}
+
 static gboolean looks_like_math(const char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
-    if (*s == '=') return TRUE;
+    gboolean forced = (*s == '=');
+    if (forced) {
+        s++;
+        while (*s && isspace((unsigned char)*s)) s++;
+    }
     gboolean has_digit = FALSE, has_op = FALSE;
     for (const char *p = s; *p; p++) {
         if (isdigit((unsigned char)*p)) has_digit = TRUE;
-        else if (strchr("+-*/^()", *p)) has_op = TRUE;
+        else if (strchr("+-*/%^()", *p)) has_op = TRUE;
         else if (!isspace((unsigned char)*p) && *p != '.') return FALSE;
     }
-    return has_digit && has_op;
+    return has_digit && (has_op || forced);
 }
 
 static char *eval_math(const char *expr) {
     while (*expr && (isspace((unsigned char)*expr) || *expr == '=')) expr++;
     if (!*expr) return NULL;
-    char *cmd = g_strdup_printf("echo 'scale=4; %s' | bc -l 2>/dev/null", expr);
-    char *out = NULL;
-    if (g_spawn_command_line_sync(cmd, &out, NULL, NULL, NULL) && out) {
-        g_strstrip(out);
-        if (strchr(out, '.')) {
-            size_t len = strlen(out);
-            while (len > 0 && out[len - 1] == '0') out[--len] = '\0';
-            if (len > 0 && out[len - 1] == '.') out[--len] = '\0';
+    MathParser mp = { .p = expr, .err = false, .depth = 0 };
+    double val = mp_expr(&mp);
+    mp_skip(&mp);
+    if (mp.err || *mp.p != '\0' || !isfinite(val)) return NULL;
+
+    char buf[64];
+    if (fabs(val - round(val)) < 1e-9 && fabs(val) < 1e15) {
+        snprintf(buf, sizeof(buf), "%.0f", round(val));
+    } else {
+        snprintf(buf, sizeof(buf), "%.6f", val);
+        char *dot = strchr(buf, '.');
+        if (dot) {
+            size_t len = strlen(buf);
+            while (len > 0 && buf[len - 1] == '0') buf[--len] = '\0';
+            if (len > 0 && buf[len - 1] == '.') buf[--len] = '\0';
         }
-        if (!*out) { g_free(out); out = NULL; }
     }
-    g_free(cmd);
-    return out;
+    return g_strdup(buf);
+}
+
+static void copy_text_detached(const char *text) {
+    if (!text || !*text) return;
+    /* Set GTK clipboard first */
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (cb) gtk_clipboard_set_text(cb, text, -1);
+
+    /* Also hand off to wl-copy via direct pipe (zero shell) so clipboard survives Spotlight exit */
+    char *argv[] = { "wl-copy", NULL };
+    int stdin_fd = -1;
+    if (g_spawn_async_with_pipes(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                 NULL, NULL, NULL, &stdin_fd, NULL, NULL, NULL) && stdin_fd >= 0) {
+        ssize_t r = write(stdin_fd, text, strlen(text));
+        (void)r;
+        close(stdin_fd);
+    }
 }
 
 static void activate_item(ResultItem *it) {
     if (!it) return;
     if (it->calc_result) {
-        char *cmd = g_strdup_printf("printf '%%s' '%s' | wl-copy 2>/dev/null || true", it->calc_result);
-        g_spawn_command_line_async(cmd, NULL);
-        g_free(cmd);
+        copy_text_detached(it->calc_result);
     } else if (it->app_info) {
         record_recent_app(it->id);
-        g_app_info_launch(it->app_info, NULL, NULL, NULL);
+        GdkDisplay *disp = gdk_display_get_default();
+        GdkAppLaunchContext *ctx = disp ? gdk_display_get_app_launch_context(disp) : NULL;
+        g_app_info_launch(it->app_info, NULL, ctx ? G_APP_LAUNCH_CONTEXT(ctx) : NULL, NULL);
+        if (ctx) g_object_unref(ctx);
     }
     gtk_main_quit();
 }
@@ -357,7 +528,6 @@ static void push_app_copy(ResultItem *src, const char *badge) {
 }
 
 static void populate_recent_and_recommended(void) {
-    /* 1. Most recently launched apps */
     GPtrArray *recent_ids = load_recent_ids();
     for (guint r = 0; r < recent_ids->len && g_current->len < 4; r++) {
         const char *rid = g_ptr_array_index(recent_ids, r);
@@ -371,10 +541,9 @@ static void populate_recent_and_recommended(void) {
     }
     g_ptr_array_free(recent_ids, TRUE);
 
-    /* 2. Smart recommended everyday apps */
     static const char *rec_keys[] = {
-        "chromium", "filemanager", "terminal", "settings",
-        "calculator", "system-monitor", "text-editor", "steam", "heroic", NULL
+        "chromium", "gleam-store", "filemanager", "terminal",
+        "settings", "gleam-wallpaper", "system-monitor", "steam", NULL
     };
     for (int k = 0; rec_keys[k] != NULL && g_current->len < MAX_RESULTS; k++) {
         for (guint i = 0; i < g_all_apps->len && g_current->len < MAX_RESULTS; i++) {
@@ -386,7 +555,6 @@ static void populate_recent_and_recommended(void) {
         }
     }
 
-    /* 3. Fill any remaining slots with installed apps */
     for (guint i = 0; i < g_all_apps->len && g_current->len < MAX_RESULTS; i++) {
         push_app_copy(g_ptr_array_index(g_all_apps, i), "App");
     }
@@ -400,14 +568,15 @@ static void rebuild_results(const char *query) {
     if (g_current) g_ptr_array_free(g_current, TRUE);
     g_current = g_ptr_array_new_with_free_func(free_item);
 
-    char *q = g_utf8_strdown(query ? query : "", -1);
-    g_strstrip(q);
+    char *raw = g_strdup(query ? query : "");
+    g_strstrip(raw);
+    char *q = g_utf8_strdown(raw, -1);
 
     if (!*q) {
         populate_recent_and_recommended();
     } else {
-        if (looks_like_math(q)) {
-            char *res = eval_math(q);
+        if (looks_like_math(raw)) {
+            char *res = eval_math(raw);
             if (res) {
                 ResultItem *it = g_new0(ResultItem, 1);
                 it->name = g_strdup_printf("= %s", res);
@@ -431,6 +600,7 @@ static void rebuild_results(const char *query) {
         }
     }
 
+    g_free(raw);
     g_free(q);
     gboolean has_rows = g_current->len > 0;
     gtk_widget_set_visible(g_sep, has_rows);
@@ -446,6 +616,17 @@ static void rebuild_results(const char *query) {
 static void on_entry_changed(GtkEditable *ed, gpointer data) {
     (void)data;
     rebuild_results(gtk_entry_get_text(GTK_ENTRY(ed)));
+}
+
+static void on_entry_activate(GtkEntry *entry, gpointer data) {
+    (void)entry; (void)data;
+    GtkListBoxRow *sel = gtk_list_box_get_selected_row(GTK_LIST_BOX(g_listbox));
+    if (sel) {
+        int idx = gtk_list_box_row_get_index(sel);
+        if (idx >= 0 && g_current && idx < (int)g_current->len) {
+            activate_item(g_ptr_array_index(g_current, idx));
+        }
+    }
 }
 
 static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer data) {
@@ -474,85 +655,84 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         if (nxt) gtk_list_box_select_row(GTK_LIST_BOX(g_listbox), nxt);
         return TRUE;
     }
-    if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
-        GtkListBoxRow *sel = gtk_list_box_get_selected_row(GTK_LIST_BOX(g_listbox));
-        if (sel) on_row_activated(GTK_LIST_BOX(g_listbox), sel, NULL);
-        return TRUE;
-    }
     return FALSE;
+}
+
+static gboolean check_focus_quit(gpointer data) {
+    (void)data;
+    g_focus_out_id = 0;
+    if (g_window && !gtk_window_is_active(GTK_WINDOW(g_window)) && !gtk_grab_get_current()) {
+        gtk_main_quit();
+    }
+    return G_SOURCE_REMOVE;
 }
 
 static gboolean on_focus_out(GtkWidget *w, GdkEventFocus *ev, gpointer data) {
     (void)w; (void)ev; (void)data;
-    gtk_main_quit();
+    if (g_focus_out_id == 0) {
+        g_focus_out_id = g_timeout_add(80, check_focus_quit, NULL);
+    }
     return FALSE;
 }
 
 int main(int argc, char **argv) {
-    setenv("GDK_BACKEND", "wayland", 1);
+    signal(SIGPIPE, SIG_IGN);
+    /* Allow GTK3 to negotiate Wayland or XWayland cleanly */
     gtk_init(&argc, &argv);
 
     GdkDisplay *display = gdk_display_get_default();
-    g_is_dark = detect_dark_mode();
+    detect_appearance();
     bind_cutefish_protocols(display);
     load_all_apps();
 
-    const char *css_light =
-        "window, window.background { background-color: transparent; }\n"
-        ".spotlight-box { padding: 14px 16px 12px 16px; border-radius: 24px; }\n"
-        "entry.spotlight-entry {\n"
-        "  background: transparent; border: none; box-shadow: none;\n"
-        "  font-family: 'Inter', sans-serif; font-size: 21px; font-weight: 500;\n"
-        "  color: #0A0A0C; caret-color: #007AFF; min-height: 42px;\n"
-        "}\n"
-        "entry.spotlight-entry placeholder { color: #525258; }\n"
-        ".spotlight-sep { background-color: rgba(0, 0, 0, 0.10); min-height: 1px; margin: 6px 4px 8px 4px; }\n"
-        "list.spotlight-list { background: transparent; }\n"
-        "list.spotlight-list row { border-radius: 12px; background: transparent; }\n"
-        "list.spotlight-list row:hover { background-color: rgba(0, 0, 0, 0.06); }\n"
-        "list.spotlight-list row:selected { background-color: #007AFF; }\n"
-        "list.spotlight-list row:selected label { color: #FFFFFF; }\n"
-        ".result-title { font-family: 'Inter', sans-serif; font-size: 14.5px; font-weight: 600; color: #0A0A0C; }\n"
-        ".result-sub { font-family: 'Inter', sans-serif; font-size: 11.5px; color: #48484E; }\n"
-        ".result-badge {\n"
-        "  font-family: 'Inter', sans-serif; font-size: 10.5px; font-weight: 600;\n"
-        "  color: #525258; background-color: rgba(0, 0, 0, 0.07);\n"
-        "  border-radius: 8px; padding: 2px 8px;\n"
-        "}\n"
-        "list.spotlight-list row:selected .result-badge {\n"
-        "  color: #FFFFFF; background-color: rgba(255, 255, 255, 0.22);\n"
-        "}\n";
+    gboolean use_solid_bg = (g_blur == NULL || g_reduce_trans);
+    const char *box_bg = use_solid_bg
+        ? (g_is_dark ? "background-color: rgba(24, 28, 38, 0.96); border: 1px solid rgba(255,255,255,0.14);"
+                     : "background-color: rgba(250, 251, 255, 0.97); border: 1px solid rgba(0,0,0,0.12);")
+        : "background-color: transparent;";
 
-    const char *css_dark =
+    char *css_text = g_strdup_printf(
         "window, window.background { background-color: transparent; }\n"
-        ".spotlight-box { padding: 14px 16px 12px 16px; border-radius: 24px; }\n"
+        ".spotlight-box { padding: 14px 16px 12px 16px; border-radius: 24px; %s }\n"
         "entry.spotlight-entry {\n"
         "  background: transparent; border: none; box-shadow: none;\n"
         "  font-family: 'Inter', sans-serif; font-size: 21px; font-weight: 500;\n"
-        "  color: #F5F7FA; caret-color: #0A84FF; min-height: 42px;\n"
+        "  color: %s; caret-color: %s; min-height: 42px;\n"
         "}\n"
-        "entry.spotlight-entry placeholder { color: #8E95A5; }\n"
-        ".spotlight-sep { background-color: rgba(255, 255, 255, 0.12); min-height: 1px; margin: 6px 4px 8px 4px; }\n"
+        "entry.spotlight-entry placeholder { color: %s; }\n"
+        ".spotlight-sep { background-color: %s; min-height: 1px; margin: 6px 4px 8px 4px; }\n"
         "list.spotlight-list { background: transparent; }\n"
         "list.spotlight-list row { border-radius: 12px; background: transparent; }\n"
-        "list.spotlight-list row:hover { background-color: rgba(255, 255, 255, 0.08); }\n"
-        "list.spotlight-list row:selected { background-color: #0A84FF; }\n"
+        "list.spotlight-list row:hover { background-color: %s; }\n"
+        "list.spotlight-list row:selected { background-color: %s; }\n"
         "list.spotlight-list row:selected label { color: #FFFFFF; }\n"
-        ".result-title { font-family: 'Inter', sans-serif; font-size: 14.5px; font-weight: 600; color: #F5F7FA; }\n"
-        ".result-sub { font-family: 'Inter', sans-serif; font-size: 11.5px; color: #A1A8B8; }\n"
+        ".result-title { font-family: 'Inter', sans-serif; font-size: 14.5px; font-weight: 600; color: %s; }\n"
+        ".result-sub { font-family: 'Inter', sans-serif; font-size: 11.5px; color: %s; }\n"
         ".result-badge {\n"
         "  font-family: 'Inter', sans-serif; font-size: 10.5px; font-weight: 600;\n"
-        "  color: #D1D5DB; background-color: rgba(255, 255, 255, 0.12);\n"
-        "  border-radius: 8px; padding: 2px 8px;\n"
+        "  color: %s; background-color: %s; border-radius: 8px; padding: 2px 8px;\n"
         "}\n"
         "list.spotlight-list row:selected .result-badge {\n"
         "  color: #FFFFFF; background-color: rgba(255, 255, 255, 0.24);\n"
-        "}\n";
+        "}\n",
+        box_bg,
+        g_is_dark ? "#F5F7FA" : "#0A0A0C",
+        g_is_dark ? "#0A84FF" : "#007AFF",
+        g_is_dark ? "#8E95A5" : "#525258",
+        g_is_dark ? "rgba(255, 255, 255, 0.12)" : "rgba(0, 0, 0, 0.10)",
+        g_is_dark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.06)",
+        g_is_dark ? "#0A84FF" : "#007AFF",
+        g_is_dark ? "#F5F7FA" : "#0A0A0C",
+        g_is_dark ? "#A1A8B8" : "#48484E",
+        g_is_dark ? "#D1D5DB" : "#525258",
+        g_is_dark ? "rgba(255, 255, 255, 0.12)" : "rgba(0, 0, 0, 0.07)");
 
     GtkCssProvider *css = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css, g_is_dark ? css_dark : css_light, -1, NULL);
+    gtk_css_provider_load_from_data(css, css_text, -1, NULL);
+    g_free(css_text);
     gtk_style_context_add_provider_for_screen(
         gdk_screen_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
 
     g_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(g_window), "Spotlight");
@@ -579,7 +759,7 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(search_row), search_icon, FALSE, FALSE, 0);
 
     g_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(g_entry), "Gleam Search...");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(g_entry), "Gleam Search & Calculator...");
     gtk_entry_set_has_frame(GTK_ENTRY(g_entry), FALSE);
     gtk_style_context_add_class(gtk_widget_get_style_context(g_entry), "spotlight-entry");
     gtk_box_pack_start(GTK_BOX(search_row), g_entry, TRUE, TRUE, 0);
@@ -594,12 +774,14 @@ int main(int argc, char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(g_listbox), "spotlight-list");
     gtk_box_pack_start(GTK_BOX(vbox), g_listbox, FALSE, FALSE, 0);
 
+    g_signal_connect(g_window, "realize", G_CALLBACK(on_realize), NULL);
     g_signal_connect(g_window, "draw", G_CALLBACK(on_draw_transparent), NULL);
     g_signal_connect(g_window, "size-allocate", G_CALLBACK(on_size_allocate), NULL);
     g_signal_connect(g_window, "key-press-event", G_CALLBACK(on_key_press), NULL);
     g_signal_connect(g_window, "focus-out-event", G_CALLBACK(on_focus_out), NULL);
     g_signal_connect(g_window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_signal_connect(g_entry, "changed", G_CALLBACK(on_entry_changed), NULL);
+    g_signal_connect(g_entry, "activate", G_CALLBACK(on_entry_activate), NULL);
     g_signal_connect(g_listbox, "row-activated", G_CALLBACK(on_row_activated), NULL);
 
     rebuild_results("");
@@ -608,5 +790,11 @@ int main(int argc, char **argv) {
     gtk_widget_grab_focus(g_entry);
 
     gtk_main();
+
+    if (g_focus_out_id) g_source_remove(g_focus_out_id);
+    if (g_current) g_ptr_array_free(g_current, TRUE);
+    if (g_all_apps) g_ptr_array_free(g_all_apps, TRUE);
+    if (g_blur) cutefish_surface_blur_v1_destroy(g_blur);
+    if (g_hints) cutefish_window_hints_v1_destroy(g_hints);
     return 0;
 }

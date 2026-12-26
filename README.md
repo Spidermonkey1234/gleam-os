@@ -22,12 +22,12 @@ A fast, lightweight, **liquid-glass Linux desktop** built on **Debian 13 (Trixie
 
 <br />
 
-[**Download ISO (`v1.1.1`)**](https://github.com/Spidermonkey1234/gleam-os/releases/latest) &nbsp;&bull;&nbsp; [**Watch Launch Trailer**](https://youtu.be/p-rgWZuPN74) &nbsp;&bull;&nbsp; [**4K Wallpapers**](#-31-curated-4k--live-video-wallpapers) &nbsp;&bull;&nbsp; [**Native Apps**](#-native-c-utility-suite) &nbsp;&bull;&nbsp; [**Shortcuts**](#-windows-familiar-shortcuts) &nbsp;&bull;&nbsp; [**Install Guide**](#-installation)
+[**Download ISO (`v1.2.3`)**](https://github.com/Spidermonkey1234/gleam-os/releases/latest) &nbsp;&bull;&nbsp; [**Watch Launch Trailer**](https://youtu.be/p-rgWZuPN74) &nbsp;&bull;&nbsp; [**4K Wallpapers**](#-31-curated-4k--live-video-wallpapers) &nbsp;&bull;&nbsp; [**Native Apps**](#-native-c-utility-suite) &nbsp;&bull;&nbsp; [**Shortcuts**](#-windows-familiar-shortcuts) &nbsp;&bull;&nbsp; [**Install Guide**](#-installation)
 
 <br />
 
 <a href="https://youtu.be/p-rgWZuPN74">
-  <img src="assets/hero-banner.jpg" alt="GleamOS 1.1 Liquid Glass Desktop — Click to Watch Official Launch Trailer" width="100%" />
+  <img src="assets/hero-banner.jpg" alt="GleamOS 1.2.3 Liquid Glass Desktop — Click to Watch Official Launch Trailer" width="100%" />
 </a>
 
 <sub><em>Click above to watch the official 66-second Launch Trailer on <a href="https://www.youtube.com/@GleamOS">@GleamOS</a> &bull; Try live from USB without installing!</em></sub>
@@ -42,7 +42,7 @@ A fast, lightweight, **liquid-glass Linux desktop** built on **Debian 13 (Trixie
 
 Microsoft told millions of perfectly working PCs they were "too old" for Windows 11. Other modern desktops either eat 4+ GB of RAM at idle, hide behind paywalls, or break the moment you double-click a Windows `.exe` or Android `.apk`.
 
-**GleamOS 1.1** solves all of it — **100% free & open source forever**:
+**GleamOS 1.2.3** solves all of it — **100% free & open source forever**:
 
 <table>
   <tr>
@@ -62,7 +62,7 @@ Microsoft told millions of perfectly working PCs they were "too old" for Windows
     </td>
     <td width="50%" valign="top">
       <h3>1-Click OTA Updates + Rollback</h3>
-      <p>Update GleamOS straight from GitHub Releases inside <strong>Gleam Updater</strong> with SHA-256 verification and automatic pre-update snapshots so you can roll back in one click anytime.</p>
+      <p>Update GleamOS straight from GitHub Releases inside <strong>Gleam Updater</strong> with SHA-256 + Ed25519 signature verification and automatic pre-update snapshots so you can roll back in one click anytime.</p>
     </td>
   </tr>
 </table>
@@ -174,7 +174,7 @@ Powered by the 19 KB pure-C `gleamd` daemon (~1.5 MB RSS, 0% idle CPU):
 
 ## Installation
 
-1. Download **`gleam-os-1.1.1-amd64.iso`** (~1.9 GB) from the [**Latest Release**](https://github.com/Spidermonkey1234/gleam-os/releases/latest).
+1. Download **`gleam-os-1.2.3-amd64.iso`** (~1.9 GB) from the [**Latest Release**](https://github.com/Spidermonkey1234/gleam-os/releases/latest).
 2. Copy the ISO onto a [**Ventoy**](https://www.ventoy.net/) USB drive *(recommended — drag & drop, no reflashing)*, or flash it with **Rufus** / **BalenaEtcher**.
 3. Boot from USB to try the complete Live Desktop immediately or launch **Install GleamOS** (supports clean install or dual-booting alongside Windows).
 4. Once installed, open **Gleam Updater** anytime to install future updates in 1 click without reinstalling.

@@ -1,13 +1,17 @@
 /*
  * gleam-bench-ui.c
- * Live System Flex & Health Card for GleamOS 1.1 (Win+B / gleam bench).
+ * Live System Flex & Health Card for GleamOS 1.2.3 (Win+B / gleam bench).
+ * - Direct /proc & /etc file reads (0 unnecessary shell spawns)
  * - Displays REAL live RAM usage vs Windows 11 (4,000 MB baseline) with Cairo bars
- * - Shows cold boot time, ZRAM zstd pool, Hardware Performance Tier, CPU/GPU, 0 MB compat overhead
- * - 1-click "Copy Flex Stats" (copies clean summary to Wayland clipboard), "Lite Mode", & "Auto-Repair"
+ * - Accurate compat RAM measurement (Wine, .exe, Waydroid/LXC, Darling)
+ * - Safe GTK + async wl-copy clipboard (never blocks or SIGPIPEs)
  */
 
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +19,7 @@
 #include <unistd.h>
 
 #include <cairo.h>
+#include <gio/gio.h>
 #include <gtk/gtk.h>
 
 typedef struct {
@@ -42,38 +47,225 @@ typedef struct {
 } BenchUI;
 
 static bool detect_dark_mode(void) {
-    FILE *p = popen("gdbus call --session --dest org.cutefish.Services "
-                    "--object-path /org/cutefish/Services/Appearance "
-                    "--method org.freedesktop.DBus.Properties.Get "
-                    "org.cutefish.Services.Appearance isDarkMode 2>/dev/null", "r");
-    if (!p) return false;
-    char buf[128] = {0};
-    if (fgets(buf, sizeof(buf), p)) {
-        pclose(p);
-        return strstr(buf, "true") != NULL;
+    GError *err = NULL;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
+    if (!bus) {
+        if (err) g_error_free(err);
+        return false;
     }
-    pclose(p);
+    GVariant *res = g_dbus_connection_call_sync(
+        bus,
+        "org.cutefish.Services",
+        "/org/cutefish/Services/Appearance",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", "org.cutefish.Services.Appearance", "isDarkMode"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        600,
+        NULL,
+        &err);
+    bool dark = false;
+    if (res) {
+        GVariant *val = NULL;
+        g_variant_get(res, "(v)", &val);
+        if (val) {
+            if (g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN))
+                dark = g_variant_get_boolean(val);
+            g_variant_unref(val);
+        }
+        g_variant_unref(res);
+    }
+    if (err) g_error_free(err);
+    g_object_unref(bus);
+    return dark;
+}
+
+static void read_first_line(const char *path, char *out, size_t sz, const char *fallback) {
+    snprintf(out, sz, "%s", fallback);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[256] = {0};
+    if (fgets(buf, sizeof(buf), f)) {
+        size_t l = strlen(buf);
+        while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r' || buf[l - 1] == ' '))
+            buf[--l] = '\0';
+        if (buf[0]) snprintf(out, sz, "%s", buf);
+    }
+    fclose(f);
+}
+
+static long measure_zram_mb(void) {
+    FILE *f = fopen("/proc/swaps", "r");
+    if (!f) return 0;
+    char line[512];
+    long total_kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "/dev/zram") != NULL) {
+            char dev[128], type[64];
+            long size_kb = 0;
+            if (sscanf(line, "%127s %63s %ld", dev, type, &size_kb) == 3 && size_kb > 0) {
+                total_kb += size_kb;
+            }
+        }
+    }
+    fclose(f);
+    return total_kb / 1024;
+}
+
+static void read_cpu_model(char *out, size_t sz) {
+    snprintf(out, sz, "x86_64 Processor");
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "model name", 10) == 0) {
+            char *colon = strchr(line, ':');
+            if (colon) {
+                colon++;
+                while (*colon == ' ' || *colon == '\t') colon++;
+                size_t l = strlen(colon);
+                while (l > 0 && (colon[l - 1] == '\n' || colon[l - 1] == '\r' || colon[l - 1] == ' '))
+                    colon[--l] = '\0';
+                if (*colon) {
+                    snprintf(out, sz, "%s", colon);
+                    break;
+                }
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void read_gpu_model(char *out, size_t sz) {
+    snprintf(out, sz, "Integrated Graphics");
+    const char *bins[] = { "/usr/bin/lspci", "/usr/sbin/lspci", "/sbin/lspci", NULL };
+    const char *bin = NULL;
+    for (int i = 0; bins[i]; i++) {
+        if (access(bins[i], X_OK) == 0) { bin = bins[i]; break; }
+    }
+    if (!bin) return;
+
+    const gchar *argv[] = { bin, NULL };
+    gchar *stdout_buf = NULL;
+    if (!g_spawn_sync(NULL, (gchar **)argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &stdout_buf, NULL, NULL, NULL) || !stdout_buf) {
+        return;
+    }
+
+    char *saveptr = NULL;
+    for (char *line = strtok_r(stdout_buf, "\n", &saveptr); line; line = strtok_r(NULL, "\n", &saveptr)) {
+        if (strcasestr(line, "VGA compatible controller:") ||
+            strcasestr(line, "3D controller:") ||
+            strcasestr(line, "Display controller:")) {
+            char *first_colon = strchr(line, ':');
+            char *second_colon = first_colon ? strchr(first_colon + 1, ':') : NULL;
+            char *desc = second_colon ? second_colon + 1 : line;
+            while (*desc == ' ') desc++;
+            char *rev = strstr(desc, " (rev ");
+            if (rev) *rev = '\0';
+            if (*desc) {
+                snprintf(out, sz, "%s", desc);
+                break;
+            }
+        }
+    }
+    g_free(stdout_buf);
+}
+
+static void read_boot_time(char *out, size_t sz) {
+    snprintf(out, sz, "Fast Boot");
+    const gchar *argv[] = { "/usr/bin/systemd-analyze", NULL };
+    gchar *stdout_buf = NULL;
+    gint status = 0;
+    if (!g_spawn_sync(NULL, (gchar **)argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &stdout_buf, NULL, &status, NULL) || !stdout_buf) {
+        return;
+    }
+    char *nl = strchr(stdout_buf, '\n');
+    if (nl) *nl = '\0';
+    if (strstr(stdout_buf, "Startup finished")) {
+        char *eq = strstr(stdout_buf, "= ");
+        if (eq && eq[2] != '\0') {
+            snprintf(out, sz, "%s", eq + 2);
+        }
+    }
+    g_free(stdout_buf);
+}
+
+static bool is_compat_proc(const char *comm, const char *cmdline) {
+    if (strncmp(comm, "wine", 4) == 0 ||
+        strcmp(comm, "wineserver") == 0 ||
+        strcmp(comm, "waydroid") == 0 ||
+        strcmp(comm, "darling") == 0) {
+        return true;
+    }
+    if (strcasestr(comm, ".exe") != NULL) return true;
+    if (cmdline && *cmdline) {
+        if (strcasestr(cmdline, ".exe") != NULL ||
+            strstr(cmdline, "/var/lib/waydroid") != NULL ||
+            (strcmp(comm, "lxc-start") == 0 && strstr(cmdline, "waydroid") != NULL)) {
+            return true;
+        }
+    }
     return false;
 }
 
-static void read_cmd_line(const char *cmd, char *out, size_t sz, const char *fallback) {
-    snprintf(out, sz, "%s", fallback);
-    FILE *p = popen(cmd, "r");
-    if (!p) return;
-    char buf[512] = {0};
-    if (fgets(buf, sizeof(buf), p)) {
-        size_t l = strlen(buf);
-        while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r' || buf[l - 1] == ' ')) buf[--l] = '\0';
-        if (buf[0]) snprintf(out, sz, "%s", buf);
+static long measure_compat_ram_mb(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    long total_kb = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        char path[320], comm[128] = {0}, cmdline[512] = {0};
+
+        snprintf(path, sizeof(path), "/proc/%s/comm", ent->d_name);
+        FILE *fc = fopen(path, "r");
+        if (!fc) continue;
+        if (fgets(comm, sizeof(comm), fc)) {
+            size_t l = strlen(comm);
+            while (l > 0 && (comm[l - 1] == '\n' || comm[l - 1] == '\r')) comm[--l] = '\0';
+        }
+        fclose(fc);
+        if (!comm[0]) continue;
+
+        snprintf(path, sizeof(path), "/proc/%s/cmdline", ent->d_name);
+        FILE *fcmd = fopen(path, "r");
+        if (fcmd) {
+            size_t n = fread(cmdline, 1, sizeof(cmdline) - 1, fcmd);
+            fclose(fcmd);
+            for (size_t i = 0; i < n; i++) {
+                if (cmdline[i] == '\0') cmdline[i] = ' ';
+            }
+            cmdline[n] = '\0';
+        }
+
+        if (!is_compat_proc(comm, cmdline)) continue;
+
+        snprintf(path, sizeof(path), "/proc/%s/status", ent->d_name);
+        FILE *fs = fopen(path, "r");
+        if (!fs) continue;
+        char line[256];
+        while (fgets(line, sizeof(line), fs)) {
+            if (strncmp(line, "VmRSS:", 6) == 0) {
+                long rss_kb = 0;
+                if (sscanf(line + 6, "%ld", &rss_kb) == 1 && rss_kb > 0) {
+                    total_kb += rss_kb;
+                }
+                break;
+            }
+        }
+        fclose(fs);
     }
-    pclose(p);
+    closedir(d);
+    return total_kb / 1024;
 }
 
 static void collect_metrics(BenchUI *ui) {
-    read_cmd_line("cat /etc/gleam/version 2>/dev/null", ui->version, sizeof(ui->version), "1.1.0");
-    read_cmd_line("cat /run/gleam-tier 2>/dev/null", ui->tier, sizeof(ui->tier), "balanced");
+    read_first_line("/etc/gleam/version", ui->version, sizeof(ui->version), "1.2.3");
+    read_first_line("/run/gleam-tier", ui->tier, sizeof(ui->tier), "balanced");
 
-    /* RAM from /proc/meminfo */
     long total_kb = 0, avail_kb = 0;
     FILE *f = fopen("/proc/meminfo", "r");
     if (f) {
@@ -87,22 +279,12 @@ static void collect_metrics(BenchUI *ui) {
     ui->ram_total_mb = total_kb / 1024;
     ui->ram_used_mb = (total_kb > avail_kb) ? ((total_kb - avail_kb) / 1024) : 0;
 
-    /* ZRAM pool */
-    char zbuf[64];
-    read_cmd_line("awk '/zram0/{printf \"%d\", $3/1024}' /proc/swaps 2>/dev/null", zbuf, sizeof(zbuf), "0");
-    ui->zram_mb = strtol(zbuf, NULL, 10);
+    ui->zram_mb = measure_zram_mb();
+    read_boot_time(ui->boot_str, sizeof(ui->boot_str));
+    read_cpu_model(ui->cpu_str, sizeof(ui->cpu_str));
+    read_gpu_model(ui->gpu_str, sizeof(ui->gpu_str));
 
-    /* Cold boot time */
-    read_cmd_line("systemd-analyze 2>/dev/null | head -n1 | sed -E 's/.*= //'", ui->boot_str, sizeof(ui->boot_str), "Fast Boot");
-
-    /* CPU & GPU */
-    read_cmd_line("awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null", ui->cpu_str, sizeof(ui->cpu_str), "x86_64 Processor");
-    read_cmd_line("lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n1 | sed -E 's/^[^:]+: [^:]+: //; s/ \\(rev.*//'", ui->gpu_str, sizeof(ui->gpu_str), "Integrated Graphics");
-
-    /* Compat overhead */
-    char cbuf[64];
-    read_cmd_line("ps -eo comm,rss 2>/dev/null | awk '$1 ~ /^(wineserver|wine|waydroid|darling)/ {s+=$2} END {printf \"%d\", s/1024}'", cbuf, sizeof(cbuf), "0");
-    long cmb = strtol(cbuf, NULL, 10);
+    long cmb = measure_compat_ram_mb();
     if (cmb <= 0) snprintf(ui->compat_str, sizeof(ui->compat_str), "0 MB Idle (Win / Android / macOS / Linux Ready)");
     else snprintf(ui->compat_str, sizeof(ui->compat_str), "%ld MB Active Runtime", cmb);
 }
@@ -125,7 +307,6 @@ static gboolean on_bar_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
     double gleam_frac = fmin(1.0, fmax(0.05, (double)ui->ram_used_mb / max_mb));
     double win11_frac = fmin(1.0, 4000.0 / max_mb);
 
-    /* Track 1: GleamOS */
     cairo_pill(cr, 0, 4, aw, 16);
     if (ui->is_dark) cairo_set_source_rgba(cr, 1, 1, 1, 0.08);
     else cairo_set_source_rgba(cr, 0, 0, 0, 0.07);
@@ -139,7 +320,6 @@ static gboolean on_bar_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
     cairo_fill(cr);
     cairo_pattern_destroy(g1);
 
-    /* Track 2: Windows 11 4.0 GB baseline */
     cairo_pill(cr, 0, 32, aw, 14);
     if (ui->is_dark) cairo_set_source_rgba(cr, 1, 1, 1, 0.08);
     else cairo_set_source_rgba(cr, 0, 0, 0, 0.07);
@@ -196,6 +376,13 @@ static void on_refresh(GtkButton *b, gpointer d) {
     gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Refreshed live kernel stats.");
 }
 
+static void on_wlcopy_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    (void)user_data;
+    GSubprocess *proc = G_SUBPROCESS(src);
+    g_subprocess_communicate_utf8_finish(proc, res, NULL, NULL, NULL);
+    g_object_unref(proc);
+}
+
 static void on_copy_flex(GtkButton *b, gpointer d) {
     (void)b;
     BenchUI *ui = (BenchUI *)d;
@@ -210,32 +397,47 @@ static void on_copy_flex(GtkButton *b, gpointer d) {
              "- Telemetry: 0 | Ads: 0 | Price: $0 Open Source (github.com/Spidermonkey1234/gleam-os)\n",
              ui->version, ui->ram_used_mb, ui->ram_total_mb, ui->zram_mb,
              ui->boot_str, ui->tier, ui->compat_str, ui->cpu_str, ui->gpu_str);
-    FILE *p = popen("wl-copy 2>/dev/null", "w");
-    if (p) {
-        fwrite(text, 1, strlen(text), p);
-        pclose(p);
+
+    /* Primary: native GTK clipboard (works on Wayland & XWayland) */
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gtk_clipboard_set_text(cb, text, -1);
+    gtk_clipboard_store(cb);
+
+    /* Secondary: persist clipboard past app exit via async wl-copy if available */
+    if (getenv("WAYLAND_DISPLAY") && access("/usr/bin/wl-copy", X_OK) == 0) {
+        GSubprocess *proc = g_subprocess_new(
+            G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+            NULL, "/usr/bin/wl-copy", NULL);
+        if (proc) {
+            g_subprocess_communicate_utf8_async(proc, text, NULL, on_wlcopy_done, NULL);
+        }
     }
+
     gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Copied GleamOS flex stats to clipboard!");
 }
 
 static void on_toggle_lite(GtkButton *b, gpointer d) {
     (void)b;
     BenchUI *ui = (BenchUI *)d;
-    int r = system("/usr/bin/gleam-lite toggle >/dev/null 2>&1 &");
-    (void)r;
+    const gchar *argv[] = { "/usr/bin/gleam-lite", "toggle", NULL };
+    g_spawn_async(NULL, (gchar **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
     gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Toggled Lite / Max-FPS Mode.");
 }
 
 static void on_doctor_fix(GtkButton *b, gpointer d) {
     (void)b;
     BenchUI *ui = (BenchUI *)d;
-    int r = system("cutefish-terminal -e bash -lc '/usr/bin/cf-doctor --fix; echo; read -rp \"Press Enter to close...\" _' >/dev/null 2>&1 &");
-    (void)r;
+    const gchar *argv[] = {
+        "/usr/bin/cutefish-terminal", "-e", "/bin/bash", "-c",
+        "/usr/bin/cf-doctor --fix; echo; read -rp 'Press Enter to close...' _",
+        NULL
+    };
+    g_spawn_async(NULL, (gchar **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
     gtk_label_set_text(GTK_LABEL(ui->status_lbl), "Launched Gleam Doctor auto-repair.");
 }
 
 int main(int argc, char **argv) {
-    setenv("GDK_BACKEND", "wayland", 1);
+    signal(SIGPIPE, SIG_IGN);
     gtk_init(&argc, &argv);
 
     BenchUI ui;
@@ -275,6 +477,7 @@ int main(int argc, char **argv) {
     gtk_css_provider_load_from_data(css, theme_css, -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
 
     ui.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(ui.window), "GleamOS Flex & Health");
@@ -290,12 +493,11 @@ int main(int argc, char **argv) {
     gtk_container_set_border_width(GTK_CONTAINER(root), 20);
     gtk_container_add(GTK_CONTAINER(ui.window), root);
 
-    ui.ver_lbl = gtk_label_new("GleamOS 1.1.0");
+    ui.ver_lbl = gtk_label_new("GleamOS");
     gtk_style_context_add_class(gtk_widget_get_style_context(ui.ver_lbl), "title-lg");
     gtk_label_set_xalign(GTK_LABEL(ui.ver_lbl), 0.0);
     gtk_box_pack_start(GTK_BOX(root), ui.ver_lbl, FALSE, FALSE, 0);
 
-    /* RAM Comparison Card */
     GtkWidget *ram_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_style_context_add_class(gtk_widget_get_style_context(ram_card), "card-box");
     ui.savings_lbl = gtk_label_new("");
@@ -316,7 +518,6 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(ram_card), legend, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), ram_card, FALSE, FALSE, 0);
 
-    /* System Details Card */
     GtkWidget *det_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_style_context_add_class(gtk_widget_get_style_context(det_card), "card-box");
     ui.tier_lbl = gtk_label_new("");
@@ -333,7 +534,6 @@ int main(int argc, char **argv) {
     }
     gtk_box_pack_start(GTK_BOX(root), det_card, FALSE, FALSE, 0);
 
-    /* Privacy Shield */
     GtkWidget *shield = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(shield), "shield-box");
     GtkWidget *stxt = gtk_label_new("Privacy Verified  •  0 Telemetry Daemons  •  0 Ads  •  0 Forced Accounts  •  $0 Open Source");
@@ -342,7 +542,6 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(shield), stxt, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(root), shield, FALSE, FALSE, 0);
 
-    /* Action Buttons */
     GtkWidget *brow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *b_ref = gtk_button_new_with_label("Refresh");
     gtk_style_context_add_class(gtk_widget_get_style_context(b_ref), "ghost-btn");
