@@ -74,5 +74,5 @@ fi
 
 # 3. Auto-sync any manually moved macOS .app bundles in ~/Applications or ~/.darling/Applications
 if [[ -d "$HOME/Applications" || -d "$HOME/.darling/Applications" ]]; then
-    "$CF_LIBEXEC/handle-macos.sh" --sync >/dev/null 2>&1 || true
+    /usr/bin/gleam-sync-apps >/dev/null 2>&1 || true
 fi

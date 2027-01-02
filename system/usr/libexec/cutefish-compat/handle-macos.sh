@@ -223,8 +223,12 @@ if [[ "${1:-}" == "--setup" ]]; then
     exit 0
 fi
 
+if [[ "${1:-}" == "--sync" ]]; then
+    exec /usr/bin/gleam-sync-apps
+fi
+
 if [[ $# -lt 1 || -z "${1:-}" ]]; then
-    echo "Usage: $0 [--setup | <file.dmg|file.pkg|file.app>]" >&2
+    echo "Usage: $0 [--setup | --sync | <file.dmg|file.pkg|file.app>]" >&2
     exit 1
 fi
 
